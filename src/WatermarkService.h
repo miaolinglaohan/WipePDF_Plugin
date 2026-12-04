@@ -61,8 +61,9 @@ struct CleanOptions {
     bool removeTransparentText = false; // RenderMode=3 / Opacity=0 (risky to OCR, OFF)
     bool removeLinks = false;          // ALL Link annots incl. TOC/cross-refs (OFF)
     bool removeKeywordText = true;     // URL/brand keyword text w/ size guard
+    bool removeWatermarkPatterns = true; // Tiling Patterns containing decoded watermark keyword text (safe, ON)
     bool removeBottomStrip = false;    // bottom-edge strips - OFF (risky)
-    bool removePatternFills = false;   // pattern fills - OFF (risky)
+    bool removePatternFills = false;   // ALL pattern fills blindly - OFF (risky)
     
     // For manual point-and-click target
     TargetFingerprint targetFingerprint;
@@ -70,7 +71,7 @@ struct CleanOptions {
     // URL / scanner-brand keywords that strongly indicate a watermark even at
     // small size (matched with a font-size guard inside isWatermarkText).
     std::vector<std::string> watermarkKeywords = {
-        "http://", "https://", "www.", ".com", ".cn", ".net",
+        "http://", "https://", "www.", ".com", ".cn", ".net", ".org",
         "扫描全能王", "CamScanner", "免费注册", "biaozhun"
     };
     

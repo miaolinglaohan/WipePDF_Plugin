@@ -15,6 +15,7 @@ static const wchar_t *kSettingsClass = L"WipePDFSettingsWnd";
 // Control IDs for the settings dialog.
 enum {
     IDC_CHK_TRANSPARENT = 1001,
+    IDC_CHK_WM_PATTERN,
     IDC_CHK_PATTERN,
     IDC_CHK_KEYWORD,
     IDC_CHK_LINKS,
@@ -26,6 +27,7 @@ enum {
 // Read checkbox states back into gSettings.
 static void SaveSettingsFromDialog(HWND hDlg) {
     gSettings.removeTransparentText = (SendMessageW(GetDlgItem(hDlg, IDC_CHK_TRANSPARENT), BM_GETCHECK, 0, 0) == BST_CHECKED);
+    gSettings.removeWatermarkPatterns = (SendMessageW(GetDlgItem(hDlg, IDC_CHK_WM_PATTERN), BM_GETCHECK, 0, 0) == BST_CHECKED);
     gSettings.removePatternFills = (SendMessageW(GetDlgItem(hDlg, IDC_CHK_PATTERN), BM_GETCHECK, 0, 0) == BST_CHECKED);
     gSettings.removeKeywordText = (SendMessageW(GetDlgItem(hDlg, IDC_CHK_KEYWORD), BM_GETCHECK, 0, 0) == BST_CHECKED);
     gSettings.removeLinks = (SendMessageW(GetDlgItem(hDlg, IDC_CHK_LINKS), BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -78,20 +80,21 @@ static void ShowSettingsDialog() {
 
     HWND hDlg = CreateWindowExW(0, kSettingsClass, L"WipePDF 水印清理规则设置",
                                 WS_CAPTION | WS_SYSMENU | WS_OVERLAPPED,
-                                CW_USEDEFAULT, CW_USEDEFAULT, 420, 300,
+                                CW_USEDEFAULT, CW_USEDEFAULT, 440, 330,
                                 NULL, NULL, hInst, NULL);
     if (!hDlg) return;
 
     // Title hint.
     CreateWindowExW(0, L"STATIC", L"选择启用的水印清理规则：",
-                    WS_CHILD | WS_VISIBLE, 16, 14, 380, 20, hDlg, NULL, hInst, NULL);
+                    WS_CHILD | WS_VISIBLE, 16, 14, 400, 20, hDlg, NULL, hInst, NULL);
 
     int y = 44;
-    CreateCheckbox(hDlg, L"清除透明/隐形文字（RenderMode=3、Opacity=0）", IDC_CHK_TRANSPARENT, 20, y, 370, 22, gSettings.removeTransparentText); y += 30;
-    CreateCheckbox(hDlg, L"清除全页 Pattern 图案填充与底纹", IDC_CHK_PATTERN, 20, y, 370, 22, gSettings.removePatternFills); y += 30;
-    CreateCheckbox(hDlg, L"清除关键词水印文本（URL、推广词等）", IDC_CHK_KEYWORD, 20, y, 370, 22, gSettings.removeKeywordText); y += 30;
-    CreateCheckbox(hDlg, L"清除链接注解（含目录跳转/外部链接，默认关闭）", IDC_CHK_LINKS, 20, y, 370, 22, gSettings.removeLinks); y += 30;
-    CreateCheckbox(hDlg, L"清除页面底部通栏与贴底小图", IDC_CHK_BOTTOMSTRIP, 20, y, 370, 22, gSettings.removeBottomStrip); y += 44;
+    CreateCheckbox(hDlg, L"清除含水印文字的 Pattern 图案（推荐，精准不误删正文）", IDC_CHK_WM_PATTERN, 20, y, 400, 22, gSettings.removeWatermarkPatterns); y += 30;
+    CreateCheckbox(hDlg, L"清除关键词水印文本（URL、推广词等）", IDC_CHK_KEYWORD, 20, y, 400, 22, gSettings.removeKeywordText); y += 30;
+    CreateCheckbox(hDlg, L"清除透明/隐形文字（RenderMode=3、Opacity=0）", IDC_CHK_TRANSPARENT, 20, y, 400, 22, gSettings.removeTransparentText); y += 30;
+    CreateCheckbox(hDlg, L"清除全部 Pattern 图案填充与底纹（激进，默认关闭）", IDC_CHK_PATTERN, 20, y, 400, 22, gSettings.removePatternFills); y += 30;
+    CreateCheckbox(hDlg, L"清除链接注解（含目录跳转/外部链接，默认关闭）", IDC_CHK_LINKS, 20, y, 400, 22, gSettings.removeLinks); y += 30;
+    CreateCheckbox(hDlg, L"清除页面底部通栏与贴底小图", IDC_CHK_BOTTOMSTRIP, 20, y, 400, 22, gSettings.removeBottomStrip); y += 44;
 
     CreateWindowExW(0, L"BUTTON", L"确定",
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
@@ -300,6 +303,13 @@ void MenuHandler::onCleanActiveDoc() {
     }
 
     CleanResult res = WatermarkService::cleanActiveDocument(gSettings);
+    if (res.totalRemoved > 0) {
+        AVPageView pv = AVDocGetPageView(avDoc);
+        if (pv) {
+            AVPageViewInvalidateRect(pv, NULL);
+            AVPageViewDrawNow(pv);
+        }
+    }
     
     std::wstring msg = L"水印清理完成！\n\n共成功检测并无损清除 " + std::to_wstring(res.totalRemoved) + L" 处水印对象。\n";
     if (res.totalRemoved > 0) {
@@ -446,8 +456,8 @@ void MenuHandler::onCleanBatch() {
         total.add(res);
 
         if (res.totalRemoved > 0) {
-            // In-place save (NULL path): PDSaveCopy is for save-to-new-path only.
-            PDDocSave(doc, PDSaveFull, NULL, ASGetDefaultFileSys(), NULL, NULL);
+            // In-place save with garbage collection so detached Pattern streams/fonts are reclaimed.
+            PDDocSave(doc, (PDSaveFull | PDSaveCollectGarbage), NULL, ASGetDefaultFileSys(), NULL, NULL);
         }
         PDDocClose(doc);
         okCount++;
@@ -636,7 +646,7 @@ void MenuHandler::onShowSettings() {
     ShowSettingsDialog();
 }
 void MenuHandler::onAbout() {
-    MessageBoxW(NULL, L"WipePDF Pro\nv1.9.1", L"WipePDF", MB_OK);
+    MessageBoxW(NULL, L"WipePDF Pro\nv1.10.0", L"WipePDF", MB_OK);
 }
 
 } // namespace wipepdf

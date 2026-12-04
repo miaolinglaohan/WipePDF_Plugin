@@ -225,6 +225,8 @@ bool SelectionTool::ExtractContainerFingerprint(PDEElement container, const ASFi
     PDEContent inner = NULL;
     if (ctype == kPDEForm) {
         inner = PDEFormGetContent((PDEForm)container);
+    } else if (ctype == kPDEGroup) {
+        inner = PDEGroupGetContent((PDEGroup)container);
     } else if (ctype == kPDEContainer) {
         inner = PDEContainerGetContent((PDEContainer)container);
         // Mark the fingerprint so deletion uses the PDF-standard watermark
@@ -241,8 +243,8 @@ bool SelectionTool::ExtractContainerFingerprint(PDEElement container, const ASFi
         if (!elem) continue;
         ASInt32 type = PDEObjectGetType((PDEObject)elem);
 
-        // Recurse into nested containers/forms to find a pickable child.
-        if (type == kPDEForm || type == kPDEContainer) {
+        // Recurse into nested containers/forms/groups to find a pickable child.
+        if (type == kPDEForm || type == kPDEContainer || type == kPDEGroup) {
             if (ExtractContainerFingerprint(elem, pageBBox, fp)) {
                 return true;
             }
@@ -495,7 +497,7 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
                     i, elemType, ASFixedToFloat(bbox.left), ASFixedToFloat(bbox.bottom),
                     ASFixedToFloat(bbox.right), ASFixedToFloat(bbox.top));
 
-            if (elemType == kPDEForm || elemType == kPDEContainer) {
+            if (elemType == kPDEForm || elemType == kPDEContainer || elemType == kPDEGroup) {
                 TargetFingerprint nestedFp;
                 if (ExtractContainerFingerprint((PDEElement)elem, bbox, nestedFp)) {
                     hit.fp = nestedFp;
@@ -538,7 +540,8 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
                         hit.fp.isPattern = true;
                     }
                 }
-                hit.priority = 30;
+                bool isFullPagePath = (bw >= pageW * 0.85f && bh >= pageH * 0.85f);
+                hit.priority = isFullPagePath ? 15 : 30; // Let text/small elements win over full-page pattern overlays
                 hits.push_back(hit);
             } else if (elemType == kPDEText) {
                 hit.fp.active = true;
@@ -590,6 +593,7 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
         opts.targetFingerprint = fp;
         opts.removeTransparentText = false;
         opts.removePatternFills = false;
+        opts.removeWatermarkPatterns = (fp.type == kPDEText);
         opts.removeKeywordText = false;
         opts.removeLinks = false;
         opts.removeBottomStrip = false;
@@ -617,12 +621,14 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
             candidates.insert(candidates.begin(), cHit);
         }
 
-        // Deduplicate overlapping candidate boxes on the same page (e.g. form container vs inner content)
+        // Deduplicate overlapping candidate boxes on the same page ONLY when they
+        // share the same elemType (never let a full-page Pattern kPDEPath drop an
+        // overlapping kPDEText watermark whose union bbox happens to share the center).
         std::vector<wipepdf::WatermarkCandidate> uniqueCands;
         for (const auto& c : candidates) {
             bool isDup = false;
             for (const auto& u : uniqueCands) {
-                if (c.pageIndex == u.pageIndex) {
+                if (c.pageIndex == u.pageIndex && c.elemType == u.elemType) {
                     float cx1 = ASFixedToFloat((c.bbox.left + c.bbox.right) / 2);
                     float cy1 = ASFixedToFloat((c.bbox.bottom + c.bbox.top) / 2);
                     float cx2 = ASFixedToFloat((u.bbox.left + u.bbox.right) / 2);
@@ -666,7 +672,7 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
         msg += L"  - 占页位置：水平 " + std::to_wstring((int)(fp.relX * 100)) + L"%，垂直 " + std::to_wstring((int)(fp.relY * 100)) + L"%\n";
         msg += L"  - 占页宽度：" + std::to_wstring((int)(fp.relW * 100)) + L"%，占页高度：" + std::to_wstring((int)(fp.relH * 100)) + L"%\n";
 
-        bool fullPageRisk = (fp.relW > 0.6f && fp.relH > 0.6f);
+        bool fullPageRisk = (fp.type == kPDEImage && fp.relW > 0.6f && fp.relH > 0.6f);
         if (fullPageRisk) {
             msg += L"\n⚠️ 注意：该元素是整页扫描底图/背景图片（底图融合水印）。\n"
                    L"若直接删除该底图会导致页面正文内容全部丢失！\n"

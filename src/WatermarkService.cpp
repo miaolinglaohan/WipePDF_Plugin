@@ -1,7 +1,11 @@
 #include "WatermarkService.h"
 #include "BackupService.h"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdint>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -111,16 +115,38 @@ static bool KeywordHitEncoded(const std::string &raw, const std::string &utf8Key
     return raw.find(pat) != std::string::npos;
 }
 
+// Helper: true when every byte is printable ASCII (0x20..0x7E).
+// (Note: std::string::find_first_not_of(" -~") does NOT support regex ranges —
+// it only checked the 3 literal chars ' ', '-', '~', breaking all ASCII keywords!)
+static bool IsAsciiString(const std::string &s) {
+    if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (c < 0x20 || c > 0x7E) return false;
+    }
+    return true;
+}
+
+// Helper: case-insensitive substring search
+static bool ContainsSubstrCaseInsensitive(const std::string &str, const std::string &sub) {
+    if (sub.empty() || str.size() < sub.size()) return false;
+    auto it = std::search(
+        str.begin(), str.end(),
+        sub.begin(), sub.end(),
+        [](char ch1, char ch2) { return std::tolower((unsigned char)ch1) == std::tolower((unsigned char)ch2); }
+    );
+    return it != str.end();
+}
+
 // Match a keyword against a PDF text-run's raw bytes. Keywords come in as
 // standard UTF-8; the run bytes can be WinAnsi/Latin-1, GBK, UTF-16BE or
 // UTF-16LE depending on how the producer embedded the text. ASCII/URL
-// keywords match the raw bytes directly; Chinese keywords are searched as
-// their GBK and UTF-16 byte patterns so encoding quirks in the PDF no longer
-// break detection (previously the keyword list was double-encoded garbage
-// that never matched anything).
+// keywords match case-insensitively on raw bytes (and UTF-16 fallback);
+// Chinese keywords are searched as their GBK and UTF-16 byte patterns.
 static bool KeywordInRun(const std::string &raw, const std::string &utf8Keyword) {
-    if (utf8Keyword.find_first_not_of(" -~") == std::string::npos)
-        return raw.find(utf8Keyword) != std::string::npos;
+    if (IsAsciiString(utf8Keyword))
+        return ContainsSubstrCaseInsensitive(raw, utf8Keyword) ||
+               KeywordHitEncoded(raw, utf8Keyword, true, true) ||
+               KeywordHitEncoded(raw, utf8Keyword, true, false);
     return KeywordHitEncoded(raw, utf8Keyword, false, false) ||
            KeywordHitEncoded(raw, utf8Keyword, true, true) ||
            KeywordHitEncoded(raw, utf8Keyword, true, false);
@@ -156,17 +182,6 @@ static bool FingerprintExactMatch(const std::string &raw, const std::string &fpR
 // document. Returns an empty string when the backup cannot be created.
 std::wstring WatermarkService::BackupDocumentToTemp(PDDoc pddoc) {
     return BackupService::CreateBackup(pddoc);
-}
-
-// Helper: case-insensitive substring search
-static bool ContainsSubstrCaseInsensitive(const std::string &str, const std::string &sub) {
-    if (sub.empty() || str.size() < sub.size()) return false;
-    auto it = std::search(
-        str.begin(), str.end(),
-        sub.begin(), sub.end(),
-        [](char ch1, char ch2) { return std::tolower((unsigned char)ch1) == std::tolower((unsigned char)ch2); }
-    );
-    return it != str.end();
 }
 
 // Safely read up to 64KB of decoded text from a CosStream
@@ -209,7 +224,676 @@ static std::string ReadCosStreamText(CosObj stmObj) {
     return result;
 }
 
-// Direct CosArray stream removal for isolated watermark streams (e.g. WorkPDF or batch tools).
+// ============================================================================
+// Lightweight /ToUnicode CMap decoder & Tiling Pattern Watermark Analyzer
+// ============================================================================
+
+struct ToUnicodeMap {
+    std::map<uint32_t, std::string> cidToUtf8;
+    bool hasTwoByteKeys = false;
+};
+
+static void AppendUtf8CodePoint(std::string &out, uint32_t cp) {
+    if (cp <= 0x7F) {
+        out.push_back((char)cp);
+    } else if (cp <= 0x7FF) {
+        out.push_back((char)(0xC0 | (cp >> 6)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back((char)(0xE0 | (cp >> 12)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+        out.push_back((char)(0xF0 | (cp >> 18)));
+        out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+static int HexVal(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static uint32_t ParseHexUInt(const std::string &hex) {
+    uint32_t v = 0;
+    for (char c : hex) {
+        int d = HexVal(c);
+        if (d >= 0) v = (v << 4) | (uint32_t)d;
+    }
+    return v;
+}
+
+static std::string HexUtf16BeToUtf8(const std::string &hex) {
+    std::vector<uint8_t> bytes;
+    int hi = -1;
+    for (char c : hex) {
+        int d = HexVal(c);
+        if (d < 0) continue;
+        if (hi < 0) hi = d;
+        else { bytes.push_back((uint8_t)((hi << 4) | d)); hi = -1; }
+    }
+    if (hi >= 0) bytes.push_back((uint8_t)(hi << 4));
+
+    std::string out;
+    if (bytes.size() == 1) {
+        AppendUtf8CodePoint(out, bytes[0]);
+        return out;
+    }
+    for (size_t i = 0; i + 1 < bytes.size(); i += 2) {
+        uint32_t u = ((uint32_t)bytes[i] << 8) | bytes[i + 1];
+        if (u >= 0xD800 && u <= 0xDBFF && i + 3 < bytes.size()) {
+            uint32_t lo = ((uint32_t)bytes[i + 2] << 8) | bytes[i + 3];
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                uint32_t cp = 0x10000 + (((u - 0xD800) << 10) | (lo - 0xDC00));
+                AppendUtf8CodePoint(out, cp);
+                i += 2;
+                continue;
+            }
+        }
+        AppendUtf8CodePoint(out, u);
+    }
+    return out;
+}
+
+static bool ReadNextHexToken(const std::string &s, size_t &pos, size_t endPos, std::string &outHex) {
+    size_t lt = s.find('<', pos);
+    if (lt == std::string::npos || lt >= endPos) return false;
+    size_t gt = s.find('>', lt + 1);
+    if (gt == std::string::npos || gt >= endPos) return false;
+    outHex = s.substr(lt + 1, gt - lt - 1);
+    pos = gt + 1;
+    return true;
+}
+
+static void ParseToUnicodeCMap(const std::string &cmap, ToUnicodeMap &outMap) {
+    // 1. beginbfchar ... endbfchar
+    size_t p = 0;
+    while ((p = cmap.find("beginbfchar", p)) != std::string::npos) {
+        p += 11;
+        size_t endBlock = cmap.find("endbfchar", p);
+        if (endBlock == std::string::npos) break;
+        std::string srcHex, dstHex;
+        while (ReadNextHexToken(cmap, p, endBlock, srcHex) &&
+               ReadNextHexToken(cmap, p, endBlock, dstHex)) {
+            uint32_t cid = ParseHexUInt(srcHex);
+            if (srcHex.size() > 2) outMap.hasTwoByteKeys = true;
+            outMap.cidToUtf8[cid] = HexUtf16BeToUtf8(dstHex);
+        }
+        p = endBlock + 9;
+    }
+
+    // 2. beginbfrange ... endbfrange
+    p = 0;
+    while ((p = cmap.find("beginbfrange", p)) != std::string::npos) {
+        p += 12;
+        size_t endBlock = cmap.find("endbfrange", p);
+        if (endBlock == std::string::npos) break;
+        std::string startHex, endHex;
+        while (ReadNextHexToken(cmap, p, endBlock, startHex) &&
+               ReadNextHexToken(cmap, p, endBlock, endHex)) {
+            uint32_t startCid = ParseHexUInt(startHex);
+            uint32_t endCid = ParseHexUInt(endHex);
+            if (startHex.size() > 2 || endHex.size() > 2) outMap.hasTwoByteKeys = true;
+
+            while (p < endBlock && std::isspace((unsigned char)cmap[p])) ++p;
+            if (p >= endBlock) break;
+
+            if (cmap[p] == '[') {
+                size_t closeBr = cmap.find(']', p + 1);
+                if (closeBr == std::string::npos || closeBr > endBlock) break;
+                size_t arrPos = p + 1;
+                uint32_t cur = startCid;
+                std::string dstHex;
+                while (cur <= endCid && ReadNextHexToken(cmap, arrPos, closeBr, dstHex)) {
+                    outMap.cidToUtf8[cur] = HexUtf16BeToUtf8(dstHex);
+                    if (cur == endCid) break;
+                    ++cur;
+                }
+                p = closeBr + 1;
+            } else {
+                std::string dstHex;
+                if (!ReadNextHexToken(cmap, p, endBlock, dstHex)) break;
+                uint32_t span = (endCid >= startCid) ? (endCid - startCid) : 0;
+                if (span > 4096) span = 4096; // safety cap
+                uint32_t baseCode = ParseHexUInt(dstHex);
+                for (uint32_t offset = 0; offset <= span; ++offset) {
+                    std::string utf8;
+                    AppendUtf8CodePoint(utf8, baseCode + offset);
+                    outMap.cidToUtf8[startCid + offset] = utf8;
+                }
+            }
+        }
+        p = endBlock + 10;
+    }
+}
+
+static bool IsPdfDelimOrSpace(char c) {
+    return std::isspace((unsigned char)c) ||
+           c == '(' || c == ')' || c == '<' || c == '>' ||
+           c == '[' || c == ']' || c == '{' || c == '}' ||
+           c == '/' || c == '%';
+}
+
+// Check if a PDF content stream contains a specific standalone operator token
+// (ignoring comments and literal strings).
+static bool StreamHasOperator(const std::string &stm, const std::string &op) {
+    size_t n = stm.size();
+    size_t i = 0;
+    while (i < n) {
+        char c = stm[i];
+        if (c == '%') {
+            while (i < n && stm[i] != '\r' && stm[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '(') {
+            int depth = 1;
+            ++i;
+            while (i < n && depth > 0) {
+                if (stm[i] == '\\' && i + 1 < n) { i += 2; continue; }
+                if (stm[i] == '(') ++depth;
+                else if (stm[i] == ')') --depth;
+                ++i;
+            }
+            continue;
+        }
+        if (c == '<') {
+            if (i + 1 < n && stm[i + 1] == '<') { i += 2; continue; }
+            size_t gt = stm.find('>', i + 1);
+            i = (gt == std::string::npos) ? n : gt + 1;
+            continue;
+        }
+        if (!IsPdfDelimOrSpace(c)) {
+            size_t start = i;
+            while (i < n && !IsPdfDelimOrSpace(stm[i])) ++i;
+            if (i - start == op.size() && stm.compare(start, op.size(), op) == 0) {
+                return true;
+            }
+            continue;
+        }
+        ++i;
+    }
+    return false;
+}
+
+static std::string UnescapePdfLiteralString(const std::string &stm, size_t &i) {
+    // Assumes stm[i] == '('
+    std::string out;
+    size_t n = stm.size();
+    int depth = 1;
+    ++i;
+    while (i < n && depth > 0) {
+        char c = stm[i++];
+        if (c == '\\' && i < n) {
+            char esc = stm[i++];
+            if (esc == 'n') out.push_back('\n');
+            else if (esc == 'r') out.push_back('\r');
+            else if (esc == 't') out.push_back('\t');
+            else if (esc == 'b') out.push_back('\b');
+            else if (esc == 'f') out.push_back('\f');
+            else if (esc == '(' || esc == ')' || esc == '\\') out.push_back(esc);
+            else if (esc == '\r') { if (i < n && stm[i] == '\n') ++i; }
+            else if (esc == '\n') { /* line continuation */ }
+            else if (esc >= '0' && esc <= '7') {
+                int val = esc - '0';
+                for (int k = 0; k < 2 && i < n && stm[i] >= '0' && stm[i] <= '7'; ++k) {
+                    val = (val << 3) | (stm[i++] - '0');
+                }
+                out.push_back((char)(val & 0xFF));
+            } else {
+                out.push_back(esc);
+            }
+        } else if (c == '(') {
+            ++depth;
+            out.push_back(c);
+        } else if (c == ')') {
+            --depth;
+            if (depth > 0) out.push_back(c);
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+static std::string DecodePdfHexStringBytes(const std::string &stm, size_t &i) {
+    // Assumes stm[i] == '<' and not '<<'
+    std::string out;
+    size_t n = stm.size();
+    ++i;
+    int hi = -1;
+    while (i < n && stm[i] != '>') {
+        int d = HexVal(stm[i++]);
+        if (d < 0) continue;
+        if (hi < 0) hi = d;
+        else { out.push_back((char)((hi << 4) | d)); hi = -1; }
+    }
+    if (hi >= 0) out.push_back((char)(hi << 4));
+    if (i < n && stm[i] == '>') ++i;
+    return out;
+}
+
+static std::string DecodeBytesWithCMap(const std::string &raw, const ToUnicodeMap &cmap) {
+    std::string out;
+    size_t i = 0;
+    while (i < raw.size()) {
+        if (i + 1 < raw.size()) {
+            uint32_t k2 = ((uint32_t)(unsigned char)raw[i] << 8) | (unsigned char)raw[i + 1];
+            auto it2 = cmap.cidToUtf8.find(k2);
+            if (it2 != cmap.cidToUtf8.end()) {
+                out += it2->second;
+                i += 2;
+                continue;
+            }
+        }
+        uint32_t k1 = (unsigned char)raw[i];
+        auto it1 = cmap.cidToUtf8.find(k1);
+        if (it1 != cmap.cidToUtf8.end()) {
+            out += it1->second;
+            i += 1;
+            continue;
+        }
+        i += (cmap.hasTwoByteKeys && i + 1 < raw.size()) ? 2 : 1;
+    }
+    return out;
+}
+
+struct FontMapCollector {
+    std::map<std::string, ToUnicodeMap> fontMaps;
+};
+
+static ACCB1 ASBool ACCB2 CollectFontToUnicodeProc(CosObj key, CosObj value, void *clientData) {
+    auto *collector = static_cast<FontMapCollector*>(clientData);
+    if (CosObjGetType(key) == CosName && CosObjGetType(value) == CosDict) {
+        const char *fname = ASAtomGetString(CosNameValue(key));
+        if (fname) {
+            CosObj tu = CosDictGet(value, ASAtomFromString("ToUnicode"));
+            if (CosObjGetType(tu) == CosStream) {
+                std::string cmapText = ReadCosStreamText(tu);
+                if (!cmapText.empty()) {
+                    ToUnicodeMap map;
+                    ParseToUnicodeCMap(cmapText, map);
+                    if (!map.cidToUtf8.empty()) {
+                        collector->fontMaps[fname] = std::move(map);
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static void ExtractPatternStreamText(CosObj patDict, const std::string &stm,
+                                     std::string &outDecodedUtf8, std::string &outRawBytes) {
+    FontMapCollector collector;
+    if (CosObjGetType(patDict) == CosDict) {
+        CosObj res = CosDictGet(patDict, ASAtomFromString("Resources"));
+        if (CosObjGetType(res) == CosDict) {
+            CosObj fonts = CosDictGet(res, ASAtomFromString("Font"));
+            if (CosObjGetType(fonts) == CosDict) {
+                CosObjEnumProc cb = ASCallbackCreateProto(CosObjEnumProc, &CollectFontToUnicodeProc);
+                CosObjEnum(fonts, cb, &collector);
+                ASCallbackDestroy(cb);
+            }
+        }
+    }
+
+    std::string activeFont;
+    std::string lastName;
+    bool inBT = false;
+    size_t n = stm.size();
+    size_t i = 0;
+
+    while (i < n) {
+        char c = stm[i];
+        if (c == '%') {
+            while (i < n && stm[i] != '\r' && stm[i] != '\n') ++i;
+            continue;
+        }
+        if (std::isspace((unsigned char)c)) { ++i; continue; }
+        if (c == '/') {
+            ++i;
+            size_t start = i;
+            while (i < n && !IsPdfDelimOrSpace(stm[i])) ++i;
+            lastName = stm.substr(start, i - start);
+            continue;
+        }
+        if (c == '(') {
+            std::string raw = UnescapePdfLiteralString(stm, i);
+            if (inBT && !raw.empty()) {
+                outRawBytes += raw;
+                auto it = collector.fontMaps.find(activeFont);
+                if (it != collector.fontMaps.end()) {
+                    outDecodedUtf8 += DecodeBytesWithCMap(raw, it->second);
+                } else {
+                    outDecodedUtf8 += raw;
+                }
+            }
+            continue;
+        }
+        if (c == '<') {
+            if (i + 1 < n && stm[i + 1] == '<') { i += 2; continue; }
+            std::string raw = DecodePdfHexStringBytes(stm, i);
+            if (inBT && !raw.empty()) {
+                outRawBytes += raw;
+                auto it = collector.fontMaps.find(activeFont);
+                if (it != collector.fontMaps.end()) {
+                    outDecodedUtf8 += DecodeBytesWithCMap(raw, it->second);
+                } else {
+                    outDecodedUtf8 += raw;
+                }
+            }
+            continue;
+        }
+        if (c == '[' || c == ']' || c == '>') { ++i; continue; }
+
+        size_t start = i;
+        while (i < n && !IsPdfDelimOrSpace(stm[i])) ++i;
+        std::string tok = stm.substr(start, i - start);
+        if (tok == "Tf" && !lastName.empty()) {
+            activeFont = lastName;
+        } else if (tok == "BT") {
+            inBT = true;
+        } else if (tok == "ET") {
+            inBT = false;
+        }
+    }
+}
+
+struct LowOpacityCheckCtx {
+    bool hasLowOpacity = false;
+};
+
+static double GetCosNumberVal(CosObj obj, bool &ok) {
+    CosType t = CosObjGetType(obj);
+    if (t == CosReal) { ok = true; return (double)CosFloatValue(obj); }
+    if (t == CosInteger) { ok = true; return (double)CosIntegerValue(obj); }
+    ok = false;
+    return 1.0;
+}
+
+static ACCB1 ASBool ACCB2 CheckLowOpacityExtGStateProc(CosObj key, CosObj value, void *clientData) {
+    (void)key;
+    auto *ctx = static_cast<LowOpacityCheckCtx*>(clientData);
+    if (CosObjGetType(value) == CosDict) {
+        bool ok = false;
+        double ca = GetCosNumberVal(CosDictGet(value, ASAtomFromString("ca")), ok);
+        if (ok && ca <= 0.05) { ctx->hasLowOpacity = true; return false; }
+        double CA = GetCosNumberVal(CosDictGet(value, ASAtomFromString("CA")), ok);
+        if (ok && CA <= 0.05) { ctx->hasLowOpacity = true; return false; }
+    }
+    return true;
+}
+
+static bool HasLowOpacityExtGState(CosObj patDict) {
+    if (CosObjGetType(patDict) != CosDict) return false;
+    CosObj res = CosDictGet(patDict, ASAtomFromString("Resources"));
+    if (CosObjGetType(res) != CosDict) return false;
+    CosObj egs = CosDictGet(res, ASAtomFromString("ExtGState"));
+    if (CosObjGetType(egs) != CosDict) return false;
+
+    LowOpacityCheckCtx ctx;
+    CosObjEnumProc cb = ASCallbackCreateProto(CosObjEnumProc, &CheckLowOpacityExtGStateProc);
+    CosObjEnum(egs, cb, &ctx);
+    ASCallbackDestroy(cb);
+    return ctx.hasLowOpacity;
+}
+
+static bool MatchesWatermarkKeywords(const std::string &decodedUtf8, const std::string &rawBytes,
+                                     const CleanOptions &opts, std::string &outKeyword) {
+    if (opts.targetFingerprint.active && opts.targetFingerprint.type == kPDEText && !opts.targetFingerprint.textContent.empty()) {
+        const std::string &fp = opts.targetFingerprint.textContent;
+        if (ContainsSubstrCaseInsensitive(decodedUtf8, fp) || ContainsSubstrCaseInsensitive(rawBytes, fp)) {
+            outKeyword = fp;
+            return true;
+        }
+    }
+
+    auto checkList = [&](const std::vector<std::string> &list) -> bool {
+        for (const auto &kw : list) {
+            if (kw.empty()) continue;
+            bool kwAscii = IsAsciiString(kw);
+            if (kwAscii) {
+                if (ContainsSubstrCaseInsensitive(decodedUtf8, kw) || ContainsSubstrCaseInsensitive(rawBytes, kw)) {
+                    outKeyword = kw;
+                    return true;
+                }
+            } else {
+                if (decodedUtf8.find(kw) != std::string::npos || KeywordInRun(rawBytes, kw)) {
+                    outKeyword = kw;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    if (opts.removeWatermarkPatterns || opts.removeKeywordText) {
+        if (checkList(opts.watermarkKeywords)) return true;
+        if (checkList(opts.customKeywords)) return true;
+    }
+    return false;
+}
+
+// Precision analyzer for Tiling Pattern (/PatternType 1) watermarks.
+// Safety-first guard:
+//  1) Only /PatternType 1 (Tiling Pattern) streams are inspected; Shading Patterns are skipped.
+//  2) Must contain text operators (BT ... ET) — geometric hatch/grid patterns are NEVER touched.
+//  3) Default mode requires decoded text (/ToUnicode CMap + raw) to explicitly match a watermark keyword.
+//  4) Stealth low-opacity (/ca <= 0.05) or invisible (3 Tr) text patterns without keywords are
+//     only removed when opts.removeTransparentText is explicitly enabled.
+static bool IsWatermarkTilingPattern(CosObj patObj, const CleanOptions &opts, std::string &outKeyword) {
+    if (CosObjGetType(patObj) != CosStream) return false;
+    CosObj patDict = CosStreamDict(patObj);
+    if (CosObjGetType(patDict) != CosDict) return false;
+
+    CosObj ptObj = CosDictGet(patDict, ASAtomFromString("PatternType"));
+    if (CosObjGetType(ptObj) != CosInteger || CosIntegerValue(ptObj) != 1) return false;
+
+    std::string stmData = ReadCosStreamText(patObj);
+    if (stmData.empty()) return false;
+
+    // Mandatory guard: pure geometric patterns without text are never classified as text-pattern watermarks.
+    if (!StreamHasOperator(stmData, "BT") || !StreamHasOperator(stmData, "ET")) return false;
+
+    std::string decodedUtf8, rawBytes;
+    ExtractPatternStreamText(patDict, stmData, decodedUtf8, rawBytes);
+
+    if (MatchesWatermarkKeywords(decodedUtf8, rawBytes, opts, outKeyword)) {
+        return true;
+    }
+
+    // Optional stealth check: only active when user explicitly enabled removeTransparentText.
+    if (opts.removeTransparentText) {
+        if (HasLowOpacityExtGState(patDict) || stmData.find("3 Tr") != std::string::npos) {
+            outKeyword = "InvisiblePatternText";
+            return true;
+        }
+    }
+
+    return false;
+}
+
+struct PatternCollectorCtx {
+    const CleanOptions *opts;
+    std::set<std::string> wmPatNames;
+    std::vector<std::string> detectedKeywords;
+};
+
+static ACCB1 ASBool ACCB2 CollectWatermarkPatternsProc(CosObj key, CosObj value, void *clientData) {
+    auto *ctx = static_cast<PatternCollectorCtx*>(clientData);
+    if (CosObjGetType(key) == CosName) {
+        const char *name = ASAtomGetString(CosNameValue(key));
+        if (name) {
+            std::string kw;
+            if (IsWatermarkTilingPattern(value, *ctx->opts, kw)) {
+                ctx->wmPatNames.insert(name);
+                if (!kw.empty() &&
+                    std::find(ctx->detectedKeywords.begin(), ctx->detectedKeywords.end(), kw) == ctx->detectedKeywords.end()) {
+                    ctx->detectedKeywords.push_back(kw);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static std::set<std::string> CollectPageWatermarkPatterns(PDPage page, const CleanOptions &opts,
+                                                          std::vector<std::string> *outKeywords = NULL) {
+    std::set<std::string> result;
+    if (!page) return result;
+    CosObj pageCos = PDPageGetCosObj(page);
+    if (CosObjGetType(pageCos) != CosDict) return result;
+    CosObj resObj = CosDictGet(pageCos, ASAtomFromString("Resources"));
+    if (CosObjGetType(resObj) != CosDict) return result;
+    CosObj patDict = CosDictGet(resObj, ASAtomFromString("Pattern"));
+    if (CosObjGetType(patDict) != CosDict) return result;
+
+    PatternCollectorCtx ctx;
+    ctx.opts = &opts;
+    CosObjEnumProc cb = ASCallbackCreateProto(CosObjEnumProc, &CollectWatermarkPatternsProc);
+    CosObjEnum(patDict, cb, &ctx);
+    ASCallbackDestroy(cb);
+
+    if (outKeywords) {
+        for (const auto &kw : ctx.detectedKeywords) {
+            if (std::find(outKeywords->begin(), outKeywords->end(), kw) == outKeywords->end()) {
+                outKeywords->push_back(kw);
+            }
+        }
+    }
+    return ctx.wmPatNames;
+}
+
+// Strict stream purity validator for CosArray Pattern stream deletion.
+// Returns true ONLY if the stream draws confirmed watermark patterns and contains
+// ZERO body-content operators (no text, no images/forms, no vector strokes, no non-watermark patterns).
+static bool IsPureWatermarkPatternStream(const std::string &stm, const std::set<std::string> &wmPatNames) {
+    if (wmPatNames.empty() || stm.empty() || stm.size() > 4096) return false;
+
+    // Reject if any body-content operator is present.
+    static const char *kForbiddenOps[] = {
+        "BT", "ET", "Tj", "TJ", "Do", "BI", "ID",
+        "m", "l", "c", "v", "y", "S", "s", "B", "b", "B*", "b*", "sh"
+    };
+    for (const char *op : kForbiddenOps) {
+        if (StreamHasOperator(stm, op)) return false;
+    }
+
+    // Verify all scn/SCN pattern invocations belong exclusively to wmPatNames.
+    bool sawWmPattern = false;
+    std::string lastName;
+    size_t n = stm.size();
+    size_t i = 0;
+    while (i < n) {
+        char c = stm[i];
+        if (c == '%') {
+            while (i < n && stm[i] != '\r' && stm[i] != '\n') ++i;
+            continue;
+        }
+        if (std::isspace((unsigned char)c)) { ++i; continue; }
+        if (c == '/') {
+            ++i;
+            size_t start = i;
+            while (i < n && !IsPdfDelimOrSpace(stm[i])) ++i;
+            lastName = stm.substr(start, i - start);
+            continue;
+        }
+        if (c == '(') { UnescapePdfLiteralString(stm, i); continue; }
+        if (c == '<') {
+            if (i + 1 < n && stm[i + 1] == '<') { i += 2; continue; }
+            size_t gt = stm.find('>', i + 1);
+            i = (gt == std::string::npos) ? n : gt + 1;
+            continue;
+        }
+        if (IsPdfDelimOrSpace(c)) { ++i; continue; }
+
+        size_t start = i;
+        while (i < n && !IsPdfDelimOrSpace(stm[i])) ++i;
+        std::string tok = stm.substr(start, i - start);
+        if (tok == "scn" || tok == "SCN") {
+            if (!lastName.empty()) {
+                if (wmPatNames.count(lastName) > 0) {
+                    sawWmPattern = true;
+                } else {
+                    // References a non-watermark pattern -> do NOT delete whole stream!
+                    return false;
+                }
+            }
+            lastName.clear();
+        }
+    }
+
+    return sawWmPattern;
+}
+
+struct DictCountCtx {
+    int count = 0;
+};
+
+static ACCB1 ASBool ACCB2 CountDictEntriesProc(CosObj key, CosObj value, void *clientData) {
+    (void)key; (void)value;
+    static_cast<DictCountCtx*>(clientData)->count++;
+    return true;
+}
+
+// Physically remove unreferenced watermark pattern entries from /Resources/Pattern.
+// If /Pattern becomes empty, remove /Pattern from /Resources as well.
+static void CleanupUnusedWatermarkPatterns(PDPage page, const std::set<std::string> &candidatePatNames) {
+    if (!page || candidatePatNames.empty()) return;
+
+    CosObj pageCos = PDPageGetCosObj(page);
+    if (CosObjGetType(pageCos) != CosDict) return;
+    CosObj resObj = CosDictGet(pageCos, ASAtomFromString("Resources"));
+    if (CosObjGetType(resObj) != CosDict) return;
+    CosObj patDict = CosDictGet(resObj, ASAtomFromString("Pattern"));
+    if (CosObjGetType(patDict) != CosDict) return;
+
+    // Collect remaining content stream bytes on this page to ensure no live reference remains.
+    std::string remainingContents;
+    CosObj contentsObj = CosDictGet(pageCos, ASAtomFromString("Contents"));
+    CosType cType = CosObjGetType(contentsObj);
+    if (cType == CosStream) {
+        remainingContents = ReadCosStreamText(contentsObj);
+    } else if (cType == CosArray) {
+        ASInt32 len = CosArrayLength(contentsObj);
+        for (ASInt32 i = 0; i < len; ++i) {
+            CosObj stm = CosArrayGet(contentsObj, i);
+            if (CosObjGetType(stm) == CosStream) {
+                remainingContents += ReadCosStreamText(stm);
+                remainingContents.push_back('\n');
+            }
+        }
+    }
+
+    bool removedAny = false;
+    for (const auto &patName : candidatePatNames) {
+        std::string ref = "/" + patName;
+        if (remainingContents.find(ref) == std::string::npos) {
+            ASAtom keyAtom = ASAtomFromString(patName.c_str());
+            if (CosDictKnown(patDict, keyAtom)) {
+                CosDictRemove(patDict, keyAtom);
+                removedAny = true;
+            }
+        }
+    }
+
+    if (removedAny) {
+        DictCountCtx cnt;
+        CosObjEnumProc cb = ASCallbackCreateProto(CosObjEnumProc, &CountDictEntriesProc);
+        CosObjEnum(patDict, cb, &cnt);
+        ASCallbackDestroy(cb);
+        if (cnt.count == 0) {
+            CosDictRemove(resObj, ASAtomFromString("Pattern"));
+        }
+    }
+}
+
+// Direct CosArray stream removal for isolated watermark streams (WorkPDF XObject streams,
+// isolated transparent text watermark streams, and pure Tiling Pattern watermark streams).
 // Bypasses PDPageSetPDEContent to preserve original streams and avoid Acrobat Error 16.
 static bool CleanCosWatermarkStreams(PDPage page, const CleanOptions &opts, CleanResult &outRes) {
     if (!page) return false;
@@ -235,7 +919,14 @@ static bool CleanCosWatermarkStreams(PDPage page, const CleanOptions &opts, Clea
             searchKeywords.push_back(kw);
         }
     }
-    if (searchKeywords.empty()) return false;
+
+    std::set<std::string> wmPatNames;
+    if (opts.removeWatermarkPatterns || opts.removePatternFills ||
+        (opts.targetFingerprint.active && opts.targetFingerprint.type == kPDEText)) {
+        wmPatNames = CollectPageWatermarkPatterns(page, opts);
+    }
+
+    if (searchKeywords.empty() && wmPatNames.empty()) return false;
 
     CosObj resObj = CosDictGet(pageCos, ASAtomFromString("Resources"));
     CosObj xobjDict = CosNewNull();
@@ -244,13 +935,26 @@ static bool CleanCosWatermarkStreams(PDPage page, const CleanOptions &opts, Clea
     }
 
     bool anyRemoved = false;
+    bool removedPatternStream = false;
 
     for (ASInt32 i = numStreams - 1; i >= 0; --i) {
         CosObj stmObj = CosArrayGet(contentsObj, i);
         if (CosObjGetType(stmObj) != CosStream) continue;
 
         std::string stmData = ReadCosStreamText(stmObj);
-        if (stmData.empty() || stmData.size() > 2048) continue;
+        if (stmData.empty() || stmData.size() > 4096) continue;
+
+        // 0. Pure Tiling Pattern watermark stream check (strict whitelist)
+        if (!wmPatNames.empty() && IsPureWatermarkPatternStream(stmData, wmPatNames)) {
+            CosArrayRemoveNth(contentsObj, i);
+            anyRemoved = true;
+            removedPatternStream = true;
+            outRes.removedPatternPaths++;
+            outRes.totalRemoved++;
+            continue;
+        }
+
+        if (searchKeywords.empty() || stmData.size() > 2048) continue;
 
         // Skip if stream draws images or complex page elements
         if (stmData.find("/Image") != std::string::npos || stmData.find("BI\n") != std::string::npos) {
@@ -303,6 +1007,10 @@ static bool CleanCosWatermarkStreams(PDPage page, const CleanOptions &opts, Clea
             outRes.removedKeywordText++;
             outRes.totalRemoved++;
         }
+    }
+
+    if (removedPatternStream) {
+        CleanupUnusedWatermarkPatterns(page, wmPatNames);
     }
 
     if (anyRemoved) {
@@ -364,12 +1072,20 @@ CleanResult WatermarkService::cleanDocument(PDDoc pddoc, const CleanOptions &opt
             continue;
         }
 
-        // 3. Clean PDE Elements
+        // 3. Clean PDE Elements (for single-stream or mixed-stream pages)
+        std::set<std::string> wmPatNames;
+        if (opts.removeWatermarkPatterns || opts.removePatternFills) {
+            wmPatNames = CollectPageWatermarkPatterns(page, opts);
+        }
+
         PDEContent content = PDPageAcquirePDEContent(page, gExtensionID);
         if (content) {
             CleanResult res = cleanPageContent(page, content, opts, cropBox);
             if (res.totalRemoved > 0) {
                 PDPageSetPDEContent(page, gExtensionID);
+                if (!wmPatNames.empty() && res.removedPatternPaths > 0) {
+                    CleanupUnusedWatermarkPatterns(page, wmPatNames);
+                }
                 PDPageNotifyContentsDidChange(page);
                 totalRes.add(res);
             }
@@ -484,7 +1200,7 @@ CleanResult WatermarkService::cleanPageContent(PDPage page, PDEContent content, 
                 else if (matchType == "BottomStrip") res.removedBottomStrips++;
                 else res.removedImages++;
             }
-        } else if (type == kPDEForm || type == kPDEContainer) {
+        } else if (type == kPDEForm || type == kPDEContainer || type == kPDEGroup) {
             // A marked-content container tagged as a PDF standard watermark
             // (e.g. /Artifact /Subtype /Watermark) is removed as a whole.
             if (type == kPDEContainer && WatermarkService::isWatermarkMarkedContainer(elem)) {
@@ -499,7 +1215,9 @@ CleanResult WatermarkService::cleanPageContent(PDPage page, PDEContent content, 
             // now useless container element entirely from the page.
             PDEContent inner = (type == kPDEForm)
                 ? PDEFormGetContent((PDEForm)elem)
-                : PDEContainerGetContent((PDEContainer)elem);
+                : (type == kPDEGroup)
+                    ? PDEGroupGetContent((PDEGroup)elem)
+                    : PDEContainerGetContent((PDEContainer)elem);
             if (inner && PDEContentGetNumElems(inner) == 0) {
                 PDEContentRemoveElem(content, i);
             }
@@ -515,6 +1233,8 @@ CleanResult WatermarkService::cleanContainer(PDEElement container, const CleanOp
     PDEContent inner = NULL;
     if (ctype == kPDEForm) {
         inner = PDEFormGetContent((PDEForm)container);
+    } else if (ctype == kPDEGroup) {
+        inner = PDEGroupGetContent((PDEGroup)container);
     } else if (ctype == kPDEContainer) {
         inner = PDEContainerGetContent((PDEContainer)container);
     }
@@ -559,12 +1279,14 @@ CleanResult WatermarkService::cleanContainer(PDEElement container, const CleanOp
                 else if (matchType == "BottomStrip") res.removedBottomStrips++;
                 else res.removedImages++;
             }
-        } else if (type == kPDEForm || type == kPDEContainer) {
+        } else if (type == kPDEForm || type == kPDEContainer || type == kPDEGroup) {
             CleanResult nested = cleanContainer(elem, opts, cropBox);
             res.add(nested);
             PDEContent nestedInner = (type == kPDEForm)
                 ? PDEFormGetContent((PDEForm)elem)
-                : PDEContainerGetContent((PDEContainer)elem);
+                : (type == kPDEGroup)
+                    ? PDEGroupGetContent((PDEGroup)elem)
+                    : PDEContainerGetContent((PDEContainer)elem);
             if (nestedInner && PDEContentGetNumElems(nestedInner) == 0) {
                 PDEContentRemoveElem(inner, i);
             }
@@ -574,6 +1296,8 @@ CleanResult WatermarkService::cleanContainer(PDEElement container, const CleanOp
     if (res.totalRemoved > 0) {
         if (ctype == kPDEForm) {
             PDEFormSetContent((PDEForm)container, inner);
+        } else if (ctype == kPDEGroup) {
+            PDEGroupSetContent((PDEGroup)container, inner);
         } else {
             PDEContainerSetContent((PDEContainer)container, inner);
         }
@@ -649,7 +1373,45 @@ std::vector<ASInt32> WatermarkService::getWatermarkTextRuns(PDEText text, const 
                 std::vector<ASUns8> buf(len + 1, 0);
                 PDETextGetText(text, kPDETextRun, r, buf.data());
                 std::string s((char*)buf.data(), len);
-                float fontSize = ASFixedToFloat(tState.fontSize);
+
+                // Compute effective rendered font size using PDETextGetTextMatrix
+                // (which includes fontSize, hScale, and textRise, unlike PDETextGetMatrix).
+                ASFixedMatrix tmMat;
+                memset(&tmMat, 0, sizeof(tmMat));
+                PDETextGetTextMatrix(text, kPDETextRun, r, &tmMat);
+                float tma = ASFixedToFloat(tmMat.a), tmb = ASFixedToFloat(tmMat.b);
+                float tmc = ASFixedToFloat(tmMat.c), tmd = ASFixedToFloat(tmMat.d);
+                float tmScaleX = std::sqrt(tma * tma + tmb * tmb);
+                float tmScaleY = std::sqrt(tmc * tmc + tmd * tmd);
+                float fontSize = (tmScaleX > tmScaleY) ? tmScaleX : tmScaleY;
+
+                // Fallback: combine tState.fontSize with PDETextGetMatrix in case
+                // PDETextGetTextMatrix returned unscaled coordinates.
+                ASFixedMatrix rawMat;
+                memset(&rawMat, 0, sizeof(rawMat));
+                PDETextGetMatrix(text, kPDETextRun, r, &rawMat);
+                float ma = ASFixedToFloat(rawMat.a), mb = ASFixedToFloat(rawMat.b);
+                float mc = ASFixedToFloat(rawMat.c), md = ASFixedToFloat(rawMat.d);
+                float rawScale = (std::sqrt(ma * ma + mb * mb) > std::sqrt(mc * mc + md * md))
+                                 ? std::sqrt(ma * ma + mb * mb) : std::sqrt(mc * mc + md * md);
+                float baseSize = ASFixedToFloat(tState.fontSize);
+                if (baseSize <= 0.0f) baseSize = 1.0f;
+                float combinedSize = baseSize * rawScale;
+                if (combinedSize > fontSize) fontSize = combinedSize;
+
+                // Check if this run is visually transparent (opacity < 0.05).
+                // A transparent text run matching a URL/watermark keyword is
+                // unmistakably a hidden link watermark regardless of font size.
+                bool isInvisibleRun = (tState.renderMode == 3);
+                if (!isInvisibleRun) {
+                    PDEGraphicState gState;
+                    memset(&gState, 0, sizeof(gState));
+                    PDETextGetGState(text, kPDETextRun, r, &gState, sizeof(gState));
+                    if (gState.extGState != NULL) {
+                        float opFill = ASFixedToFloat(PDEExtGStateGetOpacityFill(gState.extGState));
+                        if (opFill < 0.05f) isInvisibleRun = true;
+                    }
+                }
 
                 // A run whose bytes are all ASCII holds real characters.
                 // CID/subset-font glyph codes contain high bytes; URL keyword
@@ -660,44 +1422,46 @@ std::vector<ASInt32> WatermarkService::getWatermarkTextRuns(PDEText text, const 
                     if (c >= 0x80) { asciiOnly = false; break; }
                 }
 
-                // URL / scanner-brand keywords. ASCII keywords (URLs) only
-                // match at watermark sizes (>= 16pt) so small body-text URLs
-                // (inline links, bibliography entries) are never removed.
-                // Chinese keywords are multi-char brand phrases whose exact
-                // GBK/UTF-16 byte patterns virtually never occur in random
-                // CID glyph codes (KeywordInRun).
+                // URL / scanner-brand keywords. Visible ASCII keywords (URLs) only
+                // match at watermark sizes (>= 15.5pt) so small body-text URLs
+                // are never removed; invisible/transparent URL runs bypass the size
+                // floor because normal body URLs are never 0% opaque.
+                bool runMatched = false;
                 for (const auto &kw : opts.watermarkKeywords) {
-                    bool kwAscii = (kw.find_first_not_of(" -~") == std::string::npos);
-                    if (kwAscii && (!asciiOnly || fontSize < 16.0f)) continue;
+                    bool kwAscii = IsAsciiString(kw);
+                    if (kwAscii && (!asciiOnly || (!isInvisibleRun && fontSize < 15.5f))) continue;
                     if (KeywordInRun(s, kw)) {
                         outMatchedType = "Keyword";
                         outMatchedKeyword = kw;
                         matchedRuns.push_back(r);
-                        continue;
+                        runMatched = true;
+                        break;
                     }
                 }
 
-                for (const auto &kw : opts.customKeywords) {
-                    bool kwAscii = (kw.find_first_not_of(" -~") == std::string::npos);
-                    if (kwAscii && (!asciiOnly || fontSize < 16.0f)) continue;
-                    if (KeywordInRun(s, kw)) {
-                        outMatchedType = "Keyword";
-                        outMatchedKeyword = kw;
-                        matchedRuns.push_back(r);
-                        continue;
+                if (!runMatched) {
+                    for (const auto &kw : opts.customKeywords) {
+                        bool kwAscii = IsAsciiString(kw);
+                        if (kwAscii && (!asciiOnly || (!isInvisibleRun && fontSize < 15.5f))) continue;
+                        if (KeywordInRun(s, kw)) {
+                            outMatchedType = "Keyword";
+                            outMatchedKeyword = kw;
+                            matchedRuns.push_back(r);
+                            runMatched = true;
+                            break;
+                        }
                     }
                 }
 
                 // CamScanner-style footer line at the page bottom. Gated by
                 // removeBottomStrip but only fires on the brand keyword, so it
                 // cannot remove normal bottom text.
-                if (opts.removeBottomStrip && bBottom < pageBottom + 60.0f) {
+                if (!runMatched && opts.removeBottomStrip && bBottom < pageBottom + 60.0f) {
                     if (KeywordInRun(s, "全能王") ||
                         KeywordInRun(s, "扫描")) {
                         outMatchedType = "Keyword";
                         outMatchedKeyword = "CamScanner Footer";
                         matchedRuns.push_back(r);
-                    continue;
                     }
                 }
             }
@@ -741,6 +1505,20 @@ bool WatermarkService::isWatermarkPath(PDEPath path, const CleanOptions &opts, c
     }
 
     // Built-in checks
+    if (isPattern && opts.removeWatermarkPatterns && gState.fillColorSpec.value.colorObj != NULL) {
+        CosObj patCos = CosNewNull();
+        DURING
+            PDEPatternGetCosObj((PDEPattern)gState.fillColorSpec.value.colorObj, &patCos);
+        HANDLER
+            patCos = CosNewNull();
+        END_HANDLER
+        std::string matchedPatKw;
+        if (IsWatermarkTilingPattern(patCos, opts, matchedPatKw)) {
+            outMatchedType = "Pattern";
+            return true;
+        }
+    }
+
     if (opts.removePatternFills && isPattern) {
         outMatchedType = "Pattern";
         return true;
@@ -855,6 +1633,8 @@ void WatermarkService::inspectContainer(PDEElement container, const CleanOptions
     PDEContent inner = NULL;
     if (ctype == kPDEForm) {
         inner = PDEFormGetContent((PDEForm)container);
+    } else if (ctype == kPDEGroup) {
+        inner = PDEGroupGetContent((PDEGroup)container);
     } else if (ctype == kPDEContainer) {
         inner = PDEContainerGetContent((PDEContainer)container);
     }
@@ -888,7 +1668,7 @@ void WatermarkService::inspectContainer(PDEElement container, const CleanOptions
             }
         } else if (type == kPDEImage) {
             res.imageElements++;
-        } else if (type == kPDEForm || type == kPDEContainer) {
+        } else if (type == kPDEForm || type == kPDEContainer || type == kPDEGroup) {
             inspectContainer(elem, opts, cropBox, res);
         }
     }
@@ -912,6 +1692,12 @@ PageInspectResult WatermarkService::inspectPage(PDDoc pddoc, ASInt32 pageIndex, 
         if (PDAnnotIsValid(annot) && PDAnnotGetSubtype(annot) == ASAtomFromString("Link")) {
             res.linkAnnotations++;
         }
+    }
+
+    // Also inspect /Resources/Pattern for decoded Tiling Pattern watermarks
+    if (opts.removeWatermarkPatterns || opts.removePatternFills) {
+        std::set<std::string> wmPats = CollectPageWatermarkPatterns(page, opts, &res.detectedKeywords);
+        (void)wmPats;
     }
 
     PDEContent content = PDPageAcquirePDEContent(page, gExtensionID);
@@ -944,7 +1730,7 @@ PageInspectResult WatermarkService::inspectPage(PDDoc pddoc, ASInt32 pageIndex, 
                 }
             } else if (type == kPDEImage) {
                 res.imageElements++;
-            } else if (type == kPDEForm || type == kPDEContainer) {
+            } else if (type == kPDEForm || type == kPDEContainer || type == kPDEGroup) {
                 inspectContainer(elem, opts, cropBox, res);
             }
         }
@@ -963,6 +1749,8 @@ void WatermarkService::scanContainer(ASInt32 pageIndex, PDEElement container, co
     ASInt32 type = PDEObjectGetType((PDEObject)container);
     if (type == kPDEForm) {
         inner = PDEFormGetContent((PDEForm)container);
+    } else if (type == kPDEGroup) {
+        inner = PDEGroupGetContent((PDEGroup)container);
     } else if (type == kPDEContainer) {
         inner = PDEContainerGetContent((PDEContainer)container);
     }
@@ -1006,7 +1794,7 @@ void WatermarkService::scanContainer(ASInt32 pageIndex, PDEElement container, co
             outCandidates.push_back(cand);
         }
 
-        if (elemType == kPDEContainer || elemType == kPDEForm) {
+        if (elemType == kPDEContainer || elemType == kPDEForm || elemType == kPDEGroup) {
             scanContainer(pageIndex, elem, opts, cropBox, outCandidates);
         }
     }
@@ -1073,7 +1861,7 @@ std::vector<WatermarkCandidate> WatermarkService::scanDocument(PDDoc pddoc, cons
                     candidates.push_back(cand);
                 }
 
-                if (elemType == kPDEContainer || elemType == kPDEForm) {
+                if (elemType == kPDEContainer || elemType == kPDEForm || elemType == kPDEGroup) {
                     scanContainer(p, elem, opts, cropBox, candidates);
                 }
             }
@@ -1090,6 +1878,8 @@ CleanResult WatermarkService::executeContainerPlan(ASInt32 pageIndex, PDEElement
     ASInt32 type = PDEObjectGetType((PDEObject)container);
     if (type == kPDEForm) {
         inner = PDEFormGetContent((PDEForm)container);
+    } else if (type == kPDEGroup) {
+        inner = PDEGroupGetContent((PDEGroup)container);
     } else if (type == kPDEContainer) {
         inner = PDEContainerGetContent((PDEContainer)container);
     }
@@ -1102,7 +1892,7 @@ CleanResult WatermarkService::executeContainerPlan(ASInt32 pageIndex, PDEElement
         
         ASInt32 elemType = PDEObjectGetType((PDEObject)elem);
         
-        if (elemType == kPDEContainer || elemType == kPDEForm) {
+        if (elemType == kPDEContainer || elemType == kPDEForm || elemType == kPDEGroup) {
             CleanResult childRes = executeContainerPlan(pageIndex, elem, plan, opts, cropBox);
             res.add(childRes);
         }
@@ -1147,6 +1937,7 @@ CleanResult WatermarkService::executeContainerPlan(ASInt32 pageIndex, PDEElement
     
     if (res.totalRemoved > 0) {
         if (type == kPDEForm) PDEFormSetContent((PDEForm)container, inner);
+        else if (type == kPDEGroup) PDEGroupSetContent((PDEGroup)container, inner);
         else PDEContainerSetContent((PDEContainer)container, inner);
     }
     return res;
@@ -1172,6 +1963,12 @@ CleanResult WatermarkService::executePlan(PDDoc pddoc, const std::vector<Waterma
             continue;
         }
 
+        std::set<std::string> wmPatNames;
+        if (opts.removeWatermarkPatterns || opts.removePatternFills ||
+            (opts.targetFingerprint.active && opts.targetFingerprint.type == kPDEText)) {
+            wmPatNames = CollectPageWatermarkPatterns(page, opts);
+        }
+
         PDEContent content = PDPageAcquirePDEContent(page, gExtensionID);
         if (content) {
             ASInt32 numElems = PDEContentGetNumElems(content);
@@ -1183,7 +1980,7 @@ CleanResult WatermarkService::executePlan(PDDoc pddoc, const std::vector<Waterma
                 
                 ASInt32 elemType = PDEObjectGetType((PDEObject)elem);
                 
-                if (elemType == kPDEContainer || elemType == kPDEForm) {
+                if (elemType == kPDEContainer || elemType == kPDEForm || elemType == kPDEGroup) {
                     CleanResult childRes = executeContainerPlan(p, elem, plan, opts, cropBox);
                     if (childRes.totalRemoved > 0) {
                         res.add(childRes);
@@ -1231,11 +2028,18 @@ CleanResult WatermarkService::executePlan(PDDoc pddoc, const std::vector<Waterma
             }
             if (changed) {
                 PDPageSetPDEContent(page, gExtensionID);
+                if (!wmPatNames.empty()) {
+                    CleanupUnusedWatermarkPatterns(page, wmPatNames);
+                }
                 PDPageNotifyContentsDidChange(page);
             }
             PDPageReleasePDEContent(page, gExtensionID);
         }
         PDPageRelease(page);
+    }
+
+    if (res.totalRemoved > 0) {
+        PDDocSetFlags(pddoc, PDDocNeedsSave);
     }
     return res;
 }
