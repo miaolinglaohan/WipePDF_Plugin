@@ -167,9 +167,10 @@ def t06(doc, res):
 
 
 @sample("T07", "大标题里的网址（18pt，“Welcome to www.t07-title.cn”），独立流",
-        {"Welcome to www.t07-title.cn": "removed"},
-        "边界情况：规则上会被当作水印删除（已知取舍，记录实际结果）")
+        {"Welcome to www.t07-title.cn": "kept"},
+        "v1.10.3 起：网址前后混有普通单词，视为标题正文保留（第 1 页在正文流内，第 2、3 页为独立流）")
 def t07(doc, res):
+    append_into_single_stream(doc, doc[0], text_stream([lit("Welcome to www.t07-title.cn")], 18, 100, 650))
     for p in (1, 2):
         append_stream_to_page(doc, doc[p], text_stream([lit("Welcome to www.t07-title.cn")], 18, 100, 650))
 
@@ -185,8 +186,8 @@ def t08(doc, res):
 
 
 @sample("T09", "正文中出现中文推广词“关注微信公众号”（10pt 可见）",
-        {"关注微信公众号": "removed"},
-        "已知风险：中文关键词无字号守卫，预计会被删（第 1 页在正文流内，第 2、3 页为独立流）")
+        {"关注微信公众号": "kept"},
+        "v1.10.3 起：中文推广词也要求字号 >= 15.5pt，正文小字保留（第 1 页在正文流内，第 2、3 页为独立流）")
 def t09(doc, res):
     blk = text_stream([ucs2("关注微信公众号")], 10, 80, 160, font="WPSong")
     append_into_single_stream(doc, doc[0], blk)
@@ -239,6 +240,36 @@ def t13(doc, res):
     for p in (1, 2):
         doc.xref_set_key(doc[p].xref, "Resources/XObject/WPFm2", f"{form} 0 R")
         append_stream_to_page(doc, doc[p], b"q\n/WPFm2 Do\nQ")
+
+
+@sample("T14", "大号中文推广词“加群领取资料”（30pt 可见）",
+        {"加群领取资料": "removed"},
+        "反向验证：大字号中文推广水印仍能删除（第 1 页在正文流内，第 2、3 页为独立流）")
+def t14(doc, res):
+    blk = text_stream([ucs2("加群领取资料")], 30, 120, 420, font="WPSong")
+    append_into_single_stream(doc, doc[0], blk)
+    for p in (1, 2):
+        append_stream_to_page(doc, doc[p], blk)
+
+
+@sample("T15", "只有网址的 18pt 文字“(www.t15-wm.cn)”",
+        {"www.t15-wm.cn": "removed"},
+        "反向验证：纯网址（带括号标点）仍按水印删除（第 1 页在正文流内，第 2、3 页为独立流）")
+def t15(doc, res):
+    blk = text_stream([lit("(www.t15-wm.cn)")], 18, 300, 700)
+    append_into_single_stream(doc, doc[0], blk)
+    for p in (1, 2):
+        append_stream_to_page(doc, doc[p], blk)
+
+
+@sample("T16", "单词与网址粘连“Visitwww.t16-glue.cn”（18pt）",
+        {"Visitwww.t16-glue.cn": "kept"},
+        "\"www.\" 前粘着普通单词，视为正文保留（第 1 页在正文流内，第 2、3 页为独立流）")
+def t16(doc, res):
+    blk = text_stream([lit("Visitwww.t16-glue.cn")], 18, 100, 720)
+    append_into_single_stream(doc, doc[0], blk)
+    for p in (1, 2):
+        append_stream_to_page(doc, doc[p], blk)
 
 
 def main():

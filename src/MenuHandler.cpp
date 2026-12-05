@@ -723,7 +723,7 @@ void MenuHandler::onShowSettings() {
     ShowSettingsDialog();
 }
 void MenuHandler::onAbout() {
-    MessageBoxW(NULL, L"WipePDF Pro\nv1.10.2", L"WipePDF", MB_OK);
+    MessageBoxW(NULL, L"WipePDF Pro\nv1.10.3", L"WipePDF", MB_OK);
 }
 
 } // namespace wipepdf

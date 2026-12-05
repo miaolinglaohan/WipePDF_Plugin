@@ -160,6 +160,44 @@ static bool ContainsSubstrCaseInsensitive(const std::string &str, const std::str
     return it != str.end();
 }
 
+// v1.10.3: 网址类水印的“纯网址”检查。
+// 按空白拆词，去掉词首尾标点后，每个词都必须含 ASCII 水印关键词（网址片段）；
+// 含 "www." 的词，"www." 前面只能是空或以 "://" 结尾（防止 "Welcometowww.x.cn" 这类粘连正文）。
+// 只要混有一个普通单词（如标题 "Welcome to www.x.cn"），就视为正文/标题，不当水印。
+static bool IsPureUrlText(const std::string &text, const std::vector<std::string> &keywords) {
+    bool hasUrlToken = false;
+    size_t i = 0, n = text.size();
+    while (i < n) {
+        while (i < n && std::isspace((unsigned char)text[i])) ++i;
+        size_t start = i;
+        while (i < n && !std::isspace((unsigned char)text[i])) ++i;
+        if (start == i) break;
+        std::string tok = text.substr(start, i - start);
+        // 去掉词首尾的 ASCII 标点（括号、引号、逗号等）；非 ASCII 字节保留，视为文字
+        size_t b = 0, e = tok.size();
+        while (b < e && (unsigned char)tok[b] < 0x80 && std::ispunct((unsigned char)tok[b])) ++b;
+        while (e > b && (unsigned char)tok[e - 1] < 0x80 && std::ispunct((unsigned char)tok[e - 1])) --e;
+        if (b >= e) continue; // 纯标点
+        tok = tok.substr(b, e - b);
+
+        bool isUrl = false;
+        for (const auto &kw : keywords) {
+            if (kw.empty() || !IsAsciiString(kw)) continue;
+            if (ContainsSubstrCaseInsensitive(tok, kw)) { isUrl = true; break; }
+        }
+        if (!isUrl) return false;
+
+        std::string lower = tok;
+        for (auto &c : lower) c = (char)std::tolower((unsigned char)c);
+        size_t w = lower.find("www.");
+        if (w != std::string::npos && w > 0) {
+            if (w < 3 || lower.compare(w - 3, 3, "://") != 0) return false;
+        }
+        hasUrlToken = true;
+    }
+    return hasUrlToken;
+}
+
 // Match a keyword against a PDF text-run's raw bytes. Keywords come in as
 // standard UTF-8; the run bytes can be WinAnsi/Latin-1, GBK, UTF-16BE or
 // UTF-16LE depending on how the producer embedded the text. ASCII/URL
@@ -1077,13 +1115,20 @@ static bool IsPureKeywordTextStream(const std::string &stm, CosObj resources,
                 bool kwAscii = IsAsciiString(kw);
                 if (kwAscii) {
                     if (sizeGuardForAscii && effectiveSize < 15.5) continue;
-                    if (ContainsSubstrCaseInsensitive(seg.decodedUtf8, kw) ||
-                        ContainsSubstrCaseInsensitive(seg.rawBytes, kw)) {
+                    bool inDecoded = ContainsSubstrCaseInsensitive(seg.decodedUtf8, kw);
+                    if (inDecoded || ContainsSubstrCaseInsensitive(seg.rawBytes, kw)) {
+                        // v1.10.3: 一键模式下网址段必须“只有网址”，混有普通单词（如标题）不算水印
+                        if (sizeGuardForAscii &&
+                            !IsPureUrlText(inDecoded ? seg.decodedUtf8 : seg.rawBytes, keywords)) {
+                            continue;
+                        }
                         segMatched = true;
                         if (outKeyword.empty()) outKeyword = kw;
                         break;
                     }
                 } else {
+                    // v1.10.3: 中文推广词同样要求字号 >= 15.5pt，正文里的小字不删
+                    if (sizeGuardForAscii && effectiveSize < 15.5) continue;
                     if (seg.decodedUtf8.find(kw) != std::string::npos ||
                         KeywordInRun(seg.rawBytes, kw)) {
                         segMatched = true;
@@ -1716,11 +1761,21 @@ std::vector<ASInt32> WatermarkService::getWatermarkTextRuns(PDEText text, const 
                 // match at watermark sizes (>= 15.5pt) so small body-text URLs
                 // are never removed; invisible/transparent URL runs bypass the size
                 // floor only when the user enabled removeTransparentText.
+                // v1.10.3: 字号守卫对中文推广词同样生效；可见网址还须“只有网址”（见 IsPureUrlText）。
+                std::vector<std::string> allKeywords(opts.watermarkKeywords);
+                allKeywords.insert(allKeywords.end(), opts.customKeywords.begin(), opts.customKeywords.end());
+                auto keywordAllowed = [&](const std::string &kw) -> bool {
+                    bool kwAscii = IsAsciiString(kw);
+                    if (kwAscii && !asciiOnly) return false;
+                    if (!isInvisibleRun && fontSize < 15.5f) return false;
+                    if (!KeywordInRun(s, kw)) return false;
+                    if (kwAscii && !isInvisibleRun && !IsPureUrlText(s, allKeywords)) return false;
+                    return true;
+                };
+
                 bool runMatched = false;
                 for (const auto &kw : opts.watermarkKeywords) {
-                    bool kwAscii = IsAsciiString(kw);
-                    if (kwAscii && (!asciiOnly || (!isInvisibleRun && fontSize < 15.5f))) continue;
-                    if (KeywordInRun(s, kw)) {
+                    if (keywordAllowed(kw)) {
                         outMatchedType = "Keyword";
                         outMatchedKeyword = kw;
                         matchedRuns.push_back(r);
@@ -1731,9 +1786,7 @@ std::vector<ASInt32> WatermarkService::getWatermarkTextRuns(PDEText text, const 
 
                 if (!runMatched) {
                     for (const auto &kw : opts.customKeywords) {
-                        bool kwAscii = IsAsciiString(kw);
-                        if (kwAscii && (!asciiOnly || (!isInvisibleRun && fontSize < 15.5f))) continue;
-                        if (KeywordInRun(s, kw)) {
+                        if (keywordAllowed(kw)) {
                             outMatchedType = "Keyword";
                             outMatchedKeyword = kw;
                             matchedRuns.push_back(r);
