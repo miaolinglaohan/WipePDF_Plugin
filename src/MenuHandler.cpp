@@ -303,6 +303,13 @@ void MenuHandler::onCleanActiveDoc() {
     }
 
     CleanResult res = WatermarkService::cleanActiveDocument(gSettings);
+    if (res.backupFailed) {
+        MessageBoxW(NULL,
+            L"安全备份创建失败，为保护您的文档，本次没有做任何修改。\n"
+            L"请检查磁盘空间或临时目录（%TEMP%）是否可写后重试。",
+            L"WipePDF 备份失败", MB_OK | MB_ICONERROR);
+        return;
+    }
     if (res.totalRemoved > 0) {
         AVPageView pv = AVDocGetPageView(avDoc);
         if (pv) {
@@ -418,14 +425,44 @@ void MenuHandler::onCleanBatch() {
 
     if (files.empty()) return;
 
+    // T6: 批次开始前对用户设置做快照，并确保不携带残留的点选指纹。
+    CleanOptions batchOpts = gSettings;
+    batchOpts.targetFingerprint.active = false;
+
+    std::vector<std::wstring> enabledRules;
+    if (batchOpts.removeWatermarkPatterns) enabledRules.push_back(L"含水印文字的 Pattern");
+    if (batchOpts.removeKeywordText) enabledRules.push_back(L"关键词水印文本");
+    if (batchOpts.removeTransparentText) enabledRules.push_back(L"透明/隐形文字");
+    if (batchOpts.removePatternFills) enabledRules.push_back(L"全部 Pattern 图案填充");
+    if (batchOpts.removeLinks) enabledRules.push_back(L"链接注解");
+    if (batchOpts.removeBottomStrip) enabledRules.push_back(L"底部通栏/贴底小图");
+
+    std::wstring rulesLine = L"启用规则：";
+    if (enabledRules.empty()) {
+        rulesLine += L"（无）";
+    } else {
+        for (size_t ri = 0; ri < enabledRules.size(); ++ri) {
+            if (ri > 0) rulesLine += L"、";
+            rulesLine += enabledRules[ri];
+        }
+    }
+
     // Confirm.
     std::wstring confirm = L"将在以下 " + std::to_wstring(files.size()) + L" 个文件上执行水印清理（会直接覆盖保存）：\n\n";
     for (const auto &f : files) confirm += L"  - " + f + L"\n";
-    confirm += L"\n是否继续？";
+    confirm += L"\n" + rulesLine + L"\n\n是否继续？";
     if (MessageBoxW(NULL, confirm.c_str(), L"WipePDF 批量清理确认", MB_YESNO | MB_ICONQUESTION) != IDYES)
         return;
 
-    // Process each file.
+    auto safeCloseDoc = [](PDDoc d) {
+        if (!d) return;
+        DURING
+            PDDocClose(d);
+        HANDLER
+        END_HANDLER
+    };
+
+    // Process each file with per-file exception isolation (T6).
     CleanResult total;
     int okCount = 0;
     std::vector<std::wstring> errors;
@@ -445,27 +482,69 @@ void MenuHandler::onCleanBatch() {
             continue;
         }
 
-        PDDoc doc = PDDocOpen(path, ASGetDefaultFileSys(), NULL, false);
+        PDDoc doc = NULL;
+        bool openOk = false;
+        DURING
+            doc = PDDocOpen(path, ASGetDefaultFileSys(), NULL, false);
+            openOk = (doc != NULL);
+        HANDLER
+            doc = NULL;
+            openOk = false;
+        END_HANDLER
         ASFileSysReleasePath(ASGetDefaultFileSys(), path);
-        if (!doc) {
+        if (!openOk || !doc) {
             errors.push_back(fullPath + L"（打开失败）");
             continue;
         }
 
-        CleanResult res = WatermarkService::cleanDocument(doc);
-        total.add(res);
+        CleanResult res;
+        bool cleanOk = false;
+        DURING
+            res = WatermarkService::cleanDocument(doc, batchOpts);
+            cleanOk = true;
+        HANDLER
+            cleanOk = false;
+        END_HANDLER
 
-        if (res.totalRemoved > 0) {
-            // In-place save with garbage collection so detached Pattern streams/fonts are reclaimed.
-            PDDocSave(doc, (PDSaveFull | PDSaveCollectGarbage), NULL, ASGetDefaultFileSys(), NULL, NULL);
+        if (!cleanOk) {
+            safeCloseDoc(doc);
+            errors.push_back(fullPath + L"（清理时发生异常，已跳过）");
+            continue;
         }
-        PDDocClose(doc);
+
+        if (res.backupFailed) {
+            safeCloseDoc(doc);
+            errors.push_back(fullPath + L"（备份创建失败，已跳过（未修改））");
+            continue;
+        }
+
+        bool saveOk = true;
+        if (res.totalRemoved > 0) {
+            saveOk = false;
+            DURING
+                // In-place save with garbage collection so detached Pattern streams/fonts are reclaimed.
+                PDDocSave(doc, (PDSaveFull | PDSaveCollectGarbage), NULL, ASGetDefaultFileSys(), NULL, NULL);
+                saveOk = true;
+            HANDLER
+                saveOk = false;
+            END_HANDLER
+        }
+
+        safeCloseDoc(doc);
+
+        if (!saveOk) {
+            errors.push_back(fullPath + L"（保存失败）");
+            continue;
+        }
+
+        total.add(res);
         okCount++;
     }
 
     // Report.
     std::wstring msg = L"批量清理完成！\n\n";
-    msg += L"  处理文件：   " + std::to_wstring(files.size()) + L" 个（成功 " + std::to_wstring(okCount) + L" 个）\n";
+    msg += L"  处理文件：   " + std::to_wstring(files.size()) + L" 个（成功 " + std::to_wstring(okCount) +
+           L" 个，失败 " + std::to_wstring(errors.size()) + L" 个）\n";
     msg += L"  共清除水印：" + std::to_wstring(total.totalRemoved) + L" 处\n";
     if (total.removedLinks > 0) msg += L"  - 链接注释：" + std::to_wstring(total.removedLinks) + L"\n";
     if (total.removedTransparentText > 0) msg += L"  - 透明文本：" + std::to_wstring(total.removedTransparentText) + L"\n";
@@ -480,8 +559,8 @@ void MenuHandler::onCleanBatch() {
         for (const auto &e : errors) msg += L"  - " + e + L"\n";
     }
 
-    msg += L"\n注意：已处理的文件已直接覆盖保存原文件。\n每个文件处理前均已在安全备份目录（%TEMP%\\WipePDF_Backups\\）自动生成备份，\n可通过主菜单“打开安全备份文件夹”查验。";
-    MessageBoxW(NULL, msg.c_str(), L"WipePDF 批量清理完成", MB_OK | MB_ICONINFORMATION);
+    msg += L"\n注意：成功处理的文件已覆盖保存；失败的文件未被修改。\n每个文件处理前均已在安全备份目录（%TEMP%\\WipePDF_Backups\\）自动生成备份，\n可通过主菜单“打开安全备份文件夹”查验。";
+    MessageBoxW(NULL, msg.c_str(), L"WipePDF 批量清理完成", MB_OK | (errors.empty() ? MB_ICONINFORMATION : MB_ICONWARNING));
 }
 void MenuHandler::onCleanMetadata() {
     AVDoc avDoc = AVAppGetActiveDoc();
@@ -503,25 +582,23 @@ void MenuHandler::onCleanMetadata() {
     if (MessageBoxW(NULL, confirm.c_str(), L"WipePDF 清除元数据确认", MB_YESNO | MB_ICONQUESTION) != IDYES)
         return;
 
-    // Safety backup of the pristine document before modification (aligned
-    // with the batch metadata flow - single-doc clean gets the same net).
-    std::wstring backupPath;
-    DURING
-        backupPath = WatermarkService::BackupDocumentToTemp(pdDoc);
-    HANDLER
-        backupPath.clear();
-    END_HANDLER
+    // T5: 修改前必须先成功创建安全备份；失败即停止，不执行元数据清除。
+    // BackupService::CreateBackup 内部已隔离 PDDocSave 异常，此处不再在 DURING 内操作 std::wstring。
+    std::wstring backupPath = WatermarkService::BackupDocumentToTemp(pdDoc);
+    if (backupPath.empty()) {
+        MessageBoxW(NULL,
+            L"安全备份创建失败，为保护您的文档，本次没有做任何修改。\n"
+            L"请检查磁盘空间或临时目录（%TEMP%）是否可写后重试。",
+            L"WipePDF 备份失败", MB_OK | MB_ICONERROR);
+        return;
+    }
 
     MetadataCleanResult res = MetadataService::cleanActiveDocument();
 
     std::wstring msg = L"元数据清除完成！\n\n";
     msg += L"  - XMP 元数据流：" + std::wstring(res.xmpReplaced ? L"已重置为空" : L"重置失败（文档可能受保护）") + L"\n";
     msg += L"  - 文档信息条目：" + std::to_wstring(res.removedInfoKeys) + L" 项已删除\n";
-    if (!backupPath.empty()) {
-        msg += L"\n操作前已自动备份原文档，可通过主菜单“打开安全备份文件夹”查验。";
-    } else {
-        msg += L"\n⚠️ 备份创建失败，本次操作未生成备份文件。";
-    }
+    msg += L"\n操作前已自动备份原文档，可通过主菜单“打开安全备份文件夹”查验。";
     msg += L"\n文档内容未做任何改动。\n请按 Ctrl+S 保存，或直接关闭文档（Acrobat 会提示保存）。";
     MessageBoxW(NULL, msg.c_str(), L"WipePDF 元数据清除完成", MB_OK | MB_ICONINFORMATION);
 }
@@ -646,7 +723,7 @@ void MenuHandler::onShowSettings() {
     ShowSettingsDialog();
 }
 void MenuHandler::onAbout() {
-    MessageBoxW(NULL, L"WipePDF Pro\nv1.10.0", L"WipePDF", MB_OK);
+    MessageBoxW(NULL, L"WipePDF Pro\nv1.10.1", L"WipePDF", MB_OK);
 }
 
 } // namespace wipepdf

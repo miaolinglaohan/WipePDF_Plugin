@@ -3,13 +3,36 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <set>
 #include <string>
 #include <vector>
 
 namespace wipepdf {
+
+// Diagnostics: append a line to %TEMP%\WipePDF_Plugin.log (mirrors SelectionTool::DiagLog).
+static void WmDiagLog(const char *fmt, ...) {
+    char line[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+
+    char tempPath[512];
+    DWORD len = GetTempPathA(sizeof(tempPath), tempPath);
+    if (len > 0) {
+        char fullPath[600];
+        snprintf(fullPath, sizeof(fullPath), "%sWipePDF_Plugin.log", tempPath);
+        FILE *fp = NULL;
+        if (fopen_s(&fp, fullPath, "a") == 0 && fp) {
+            fprintf(fp, "[WatermarkService] %s\n", line);
+            fclose(fp);
+        }
+    }
+}
 
 static bool float_eq(float a, float b) {
     return std::fabs(a - b) < 2.0f; // 2 pt tolerance
@@ -152,29 +175,11 @@ static bool KeywordInRun(const std::string &raw, const std::string &utf8Keyword)
            KeywordHitEncoded(raw, utf8Keyword, true, false);
 }
 
-// Exact whole-run match between a stored fingerprint (raw bytes captured at
-// click time) and a candidate run, tolerant of the encoding differences above.
+// T3: 严格逐字节指纹比对。同一文档同款水印原始字节必然相同；
+// 去除旧的 UTF-16 两字节归一化，避免奇数长度丢弃末字节导致“A”==“B”或空指纹全匹配。
 static bool FingerprintExactMatch(const std::string &raw, const std::string &fpRaw) {
-    if (raw == fpRaw) return true; // same encoding in practice
-    // Also compare as UTF-16BE / UTF-16LE decoded sequences.
-    auto norm16 = [](const std::string &s, bool bigEndian) {
-        std::vector<unsigned short> v;
-        size_t off = 0;
-        if (s.size() >= 2 && (unsigned char)s[0] == 0xFE && (unsigned char)s[1] == 0xFF) { bigEndian = true; off = 2; }
-        else if (s.size() >= 2 && (unsigned char)s[0] == 0xFF && (unsigned char)s[1] == 0xFE) { bigEndian = false; off = 2; }
-        for (size_t i = off; i + 1 < s.size(); i += 2) {
-            unsigned short u = bigEndian
-                ? (unsigned short)(((unsigned char)s[i] << 8) | (unsigned char)s[i + 1])
-                : (unsigned short)((unsigned char)s[i] | ((unsigned char)s[i + 1] << 8));
-            v.push_back(u);
-        }
-        return v;
-    };
-    auto a = norm16(raw, true), b = norm16(fpRaw, true);
-    if (a == b) return true;
-    a = norm16(raw, false); b = norm16(fpRaw, false);
-    if (a == b) return true;
-    return false;
+    if (fpRaw.empty()) return false;
+    return raw == fpRaw;
 }
 
 // Save a full, independent copy of the current document state to %TEMP%\WipePDF_Backups\.
@@ -526,24 +531,126 @@ static ACCB1 ASBool ACCB2 CollectFontToUnicodeProc(CosObj key, CosObj value, voi
     return true;
 }
 
-static void ExtractPatternStreamText(CosObj patDict, const std::string &stm,
-                                     std::string &outDecodedUtf8, std::string &outRawBytes) {
+struct LowOpacityCheckCtx {
+    bool hasLowOpacity = false;
+};
+
+static double GetCosNumberVal(CosObj obj, bool &ok) {
+    CosType t = CosObjGetType(obj);
+    if (t == CosReal) { ok = true; return (double)CosFloatValue(obj); }
+    if (t == CosInteger) { ok = true; return (double)CosIntegerValue(obj); }
+    ok = false;
+    return 1.0;
+}
+
+static bool ExtGStateDictHasLowOpacity(CosObj gsDict) {
+    if (CosObjGetType(gsDict) != CosDict) return false;
+    bool ok = false;
+    double ca = GetCosNumberVal(CosDictGet(gsDict, ASAtomFromString("ca")), ok);
+    if (ok && ca <= 0.05) return true;
+    double CA = GetCosNumberVal(CosDictGet(gsDict, ASAtomFromString("CA")), ok);
+    if (ok && CA <= 0.05) return true;
+    return false;
+}
+
+static bool ExtGStateNameHasLowOpacity(CosObj resources, const std::string &gsName) {
+    if (gsName.empty() || CosObjGetType(resources) != CosDict) return false;
+    CosObj egs = CosDictGet(resources, ASAtomFromString("ExtGState"));
+    if (CosObjGetType(egs) != CosDict) return false;
+    CosObj gsObj = CosDictGet(egs, ASAtomFromString(gsName.c_str()));
+    return ExtGStateDictHasLowOpacity(gsObj);
+}
+
+static ACCB1 ASBool ACCB2 CheckLowOpacityExtGStateProc(CosObj key, CosObj value, void *clientData) {
+    (void)key;
+    auto *ctx = static_cast<LowOpacityCheckCtx*>(clientData);
+    if (ExtGStateDictHasLowOpacity(value)) {
+        ctx->hasLowOpacity = true;
+        return false;
+    }
+    return true;
+}
+
+static bool HasLowOpacityExtGState(CosObj patDict) {
+    if (CosObjGetType(patDict) != CosDict) return false;
+    CosObj res = CosDictGet(patDict, ASAtomFromString("Resources"));
+    if (CosObjGetType(res) != CosDict) return false;
+    CosObj egs = CosDictGet(res, ASAtomFromString("ExtGState"));
+    if (CosObjGetType(egs) != CosDict) return false;
+
+    LowOpacityCheckCtx ctx;
+    CosObjEnumProc cb = ASCallbackCreateProto(CosObjEnumProc, &CheckLowOpacityExtGStateProc);
+    CosObjEnum(egs, cb, &ctx);
+    ASCallbackDestroy(cb);
+    return ctx.hasLowOpacity;
+}
+
+struct StreamTextSegment {
+    std::string rawBytes;
+    std::string decodedUtf8;
+    double tfSize = 0.0;
+    double tmScale = 1.0;
+};
+
+static bool ParsePdfNumber(const std::string &tok, double &outVal) {
+    if (tok.empty()) return false;
+    char *endPtr = NULL;
+    double v = std::strtod(tok.c_str(), &endPtr);
+    if (endPtr == tok.c_str() || *endPtr != '\0') return false;
+    if (!std::isfinite(v)) return false;
+    outVal = v;
+    return true;
+}
+
+// Segment-level text extractor shared by Pattern analysis and T2-1 IsPureKeywordTextStream.
+// Tracks active font (/ToUnicode), Tf font size, Tm scale, 3 Tr, and ExtGState /ca <= 0.05.
+static void ExtractStreamTextSegments(CosObj resources, const std::string &stm,
+                                      std::vector<StreamTextSegment> &outSegments,
+                                      bool &outHasTextShow,
+                                      bool &outHasInvisible) {
+    outSegments.clear();
+    outHasTextShow = false;
+    outHasInvisible = false;
+
     FontMapCollector collector;
-    if (CosObjGetType(patDict) == CosDict) {
-        CosObj res = CosDictGet(patDict, ASAtomFromString("Resources"));
-        if (CosObjGetType(res) == CosDict) {
-            CosObj fonts = CosDictGet(res, ASAtomFromString("Font"));
-            if (CosObjGetType(fonts) == CosDict) {
-                CosObjEnumProc cb = ASCallbackCreateProto(CosObjEnumProc, &CollectFontToUnicodeProc);
-                CosObjEnum(fonts, cb, &collector);
-                ASCallbackDestroy(cb);
-            }
+    if (CosObjGetType(resources) == CosDict) {
+        CosObj fonts = CosDictGet(resources, ASAtomFromString("Font"));
+        if (CosObjGetType(fonts) == CosDict) {
+            CosObjEnumProc cb = ASCallbackCreateProto(CosObjEnumProc, &CollectFontToUnicodeProc);
+            CosObjEnum(fonts, cb, &collector);
+            ASCallbackDestroy(cb);
         }
     }
 
     std::string activeFont;
     std::string lastName;
+    double curTfSize = 0.0;
+    double curTmScale = 1.0;
     bool inBT = false;
+    bool inArray = false;
+    std::string pendingRaw;
+    std::string pendingDecoded;
+    std::vector<double> numStack;
+    numStack.reserve(8);
+
+    auto appendStringOperand = [&](const std::string &raw) {
+        if (!inBT) return;
+        std::string dec;
+        auto it = collector.fontMaps.find(activeFont);
+        if (it != collector.fontMaps.end()) {
+            dec = DecodeBytesWithCMap(raw, it->second);
+        } else {
+            dec = raw;
+        }
+        if (inArray) {
+            pendingRaw += raw;
+            pendingDecoded += dec;
+        } else {
+            pendingRaw = raw;
+            pendingDecoded = dec;
+        }
+    };
+
     size_t n = stm.size();
     size_t i = 0;
 
@@ -563,83 +670,103 @@ static void ExtractPatternStreamText(CosObj patDict, const std::string &stm,
         }
         if (c == '(') {
             std::string raw = UnescapePdfLiteralString(stm, i);
-            if (inBT && !raw.empty()) {
-                outRawBytes += raw;
-                auto it = collector.fontMaps.find(activeFont);
-                if (it != collector.fontMaps.end()) {
-                    outDecodedUtf8 += DecodeBytesWithCMap(raw, it->second);
-                } else {
-                    outDecodedUtf8 += raw;
-                }
-            }
+            appendStringOperand(raw);
             continue;
         }
         if (c == '<') {
             if (i + 1 < n && stm[i + 1] == '<') { i += 2; continue; }
             std::string raw = DecodePdfHexStringBytes(stm, i);
-            if (inBT && !raw.empty()) {
-                outRawBytes += raw;
-                auto it = collector.fontMaps.find(activeFont);
-                if (it != collector.fontMaps.end()) {
-                    outDecodedUtf8 += DecodeBytesWithCMap(raw, it->second);
-                } else {
-                    outDecodedUtf8 += raw;
-                }
-            }
+            appendStringOperand(raw);
             continue;
         }
-        if (c == '[' || c == ']' || c == '>') { ++i; continue; }
+        if (c == '[') {
+            inArray = true;
+            pendingRaw.clear();
+            pendingDecoded.clear();
+            ++i;
+            continue;
+        }
+        if (c == ']') {
+            inArray = false;
+            ++i;
+            continue;
+        }
+        if (c == '>') { ++i; continue; }
 
         size_t start = i;
         while (i < n && !IsPdfDelimOrSpace(stm[i])) ++i;
         std::string tok = stm.substr(start, i - start);
-        if (tok == "Tf" && !lastName.empty()) {
-            activeFont = lastName;
+
+        double numVal = 0.0;
+        if (ParsePdfNumber(tok, numVal)) {
+            if (numStack.size() >= 8) numStack.erase(numStack.begin());
+            numStack.push_back(numVal);
+            continue;
+        }
+
+        if (tok == "Tf") {
+            if (!lastName.empty()) activeFont = lastName;
+            if (!numStack.empty()) curTfSize = std::fabs(numStack.back());
+        } else if (tok == "Tm") {
+            if (numStack.size() >= 6) {
+                size_t base = numStack.size() - 6;
+                double a = numStack[base + 0];
+                double b = numStack[base + 1];
+                double cc = numStack[base + 2];
+                double d = numStack[base + 3];
+                double sx = std::sqrt(a * a + b * b);
+                double sy = std::sqrt(cc * cc + d * d);
+                curTmScale = (sx > sy) ? sx : sy;
+            }
+        } else if (tok == "Tr") {
+            if (!numStack.empty() && (int)std::llround(numStack.back()) == 3) {
+                outHasInvisible = true;
+            }
+        } else if (tok == "gs") {
+            if (!lastName.empty() && ExtGStateNameHasLowOpacity(resources, lastName)) {
+                outHasInvisible = true;
+            }
         } else if (tok == "BT") {
             inBT = true;
+            curTmScale = 1.0;
+            inArray = false;
+            pendingRaw.clear();
+            pendingDecoded.clear();
         } else if (tok == "ET") {
             inBT = false;
+            inArray = false;
+            pendingRaw.clear();
+            pendingDecoded.clear();
+        } else if (tok == "Tj" || tok == "TJ" || tok == "'" || tok == "\"") {
+            outHasTextShow = true;
+            if (!pendingRaw.empty() || !pendingDecoded.empty()) {
+                StreamTextSegment seg;
+                seg.rawBytes = pendingRaw;
+                seg.decodedUtf8 = pendingDecoded;
+                seg.tfSize = curTfSize;
+                seg.tmScale = curTmScale;
+                outSegments.push_back(std::move(seg));
+                pendingRaw.clear();
+                pendingDecoded.clear();
+            }
         }
+        numStack.clear();
     }
 }
 
-struct LowOpacityCheckCtx {
-    bool hasLowOpacity = false;
-};
-
-static double GetCosNumberVal(CosObj obj, bool &ok) {
-    CosType t = CosObjGetType(obj);
-    if (t == CosReal) { ok = true; return (double)CosFloatValue(obj); }
-    if (t == CosInteger) { ok = true; return (double)CosIntegerValue(obj); }
-    ok = false;
-    return 1.0;
-}
-
-static ACCB1 ASBool ACCB2 CheckLowOpacityExtGStateProc(CosObj key, CosObj value, void *clientData) {
-    (void)key;
-    auto *ctx = static_cast<LowOpacityCheckCtx*>(clientData);
-    if (CosObjGetType(value) == CosDict) {
-        bool ok = false;
-        double ca = GetCosNumberVal(CosDictGet(value, ASAtomFromString("ca")), ok);
-        if (ok && ca <= 0.05) { ctx->hasLowOpacity = true; return false; }
-        double CA = GetCosNumberVal(CosDictGet(value, ASAtomFromString("CA")), ok);
-        if (ok && CA <= 0.05) { ctx->hasLowOpacity = true; return false; }
+static void ExtractPatternStreamText(CosObj patDict, const std::string &stm,
+                                     std::string &outDecodedUtf8, std::string &outRawBytes) {
+    CosObj res = CosNewNull();
+    if (CosObjGetType(patDict) == CosDict) {
+        res = CosDictGet(patDict, ASAtomFromString("Resources"));
     }
-    return true;
-}
-
-static bool HasLowOpacityExtGState(CosObj patDict) {
-    if (CosObjGetType(patDict) != CosDict) return false;
-    CosObj res = CosDictGet(patDict, ASAtomFromString("Resources"));
-    if (CosObjGetType(res) != CosDict) return false;
-    CosObj egs = CosDictGet(res, ASAtomFromString("ExtGState"));
-    if (CosObjGetType(egs) != CosDict) return false;
-
-    LowOpacityCheckCtx ctx;
-    CosObjEnumProc cb = ASCallbackCreateProto(CosObjEnumProc, &CheckLowOpacityExtGStateProc);
-    CosObjEnum(egs, cb, &ctx);
-    ASCallbackDestroy(cb);
-    return ctx.hasLowOpacity;
+    std::vector<StreamTextSegment> segs;
+    bool hasTextShow = false, hasInvisible = false;
+    ExtractStreamTextSegments(res, stm, segs, hasTextShow, hasInvisible);
+    for (const auto &seg : segs) {
+        outRawBytes += seg.rawBytes;
+        outDecodedUtf8 += seg.decodedUtf8;
+    }
 }
 
 static bool MatchesWatermarkKeywords(const std::string &decodedUtf8, const std::string &rawBytes,
@@ -892,8 +1019,148 @@ static void CleanupUnusedWatermarkPatterns(PDPage page, const std::set<std::stri
     }
 }
 
-// Direct CosArray stream removal for isolated watermark streams (WorkPDF XObject streams,
-// isolated transparent text watermark streams, and pure Tiling Pattern watermark streams).
+static bool IsAllWhitespace(const std::string &s) {
+    for (unsigned char c : s) {
+        if (!std::isspace(c)) return false;
+    }
+    return true;
+}
+
+// T2-1: 判断一段内容流（页面流或 Form XObject 流）是否“只画水印文字”。
+// 全部条件满足才返回 true：长度受限、不含非文字绘制算子、含 BT/ET 与文字显示算子、
+// 隐形文字受 allowInvisible 守卫、且每一段非空文字都命中关键词（ASCII 受字号守卫）。
+static bool IsPureKeywordTextStream(const std::string &stm, CosObj resources,
+                                    const std::vector<std::string> &keywords,
+                                    bool sizeGuardForAscii,
+                                    bool allowInvisible,
+                                    bool rawBytesOnly,
+                                    size_t maxLen,
+                                    std::string &outKeyword) {
+    if (keywords.empty() || stm.empty() || stm.size() > maxLen) return false;
+
+    static const char *kForbiddenOps[] = {
+        "BI", "ID", "EI", "Do", "sh",
+        "S", "s", "f", "F", "f*", "B", "B*", "b", "b*"
+    };
+    for (const char *op : kForbiddenOps) {
+        if (StreamHasOperator(stm, op)) return false;
+    }
+
+    if (!StreamHasOperator(stm, "BT") || !StreamHasOperator(stm, "ET")) return false;
+
+    std::vector<StreamTextSegment> segs;
+    bool hasTextShow = false;
+    bool hasInvisible = false;
+    ExtractStreamTextSegments(resources, stm, segs, hasTextShow, hasInvisible);
+
+    if (!hasTextShow || segs.empty()) return false;
+    if (hasInvisible && !allowInvisible) return false;
+
+    int nonEmptyCount = 0;
+    for (const auto &seg : segs) {
+        if (IsAllWhitespace(seg.decodedUtf8) && IsAllWhitespace(seg.rawBytes)) {
+            continue;
+        }
+        nonEmptyCount++;
+
+        double effectiveSize = std::fabs(seg.tfSize) * seg.tmScale;
+        bool segMatched = false;
+
+        for (const auto &kw : keywords) {
+            if (kw.empty()) continue;
+            if (rawBytesOnly) {
+                if (seg.rawBytes.find(kw) != std::string::npos) {
+                    segMatched = true;
+                    if (outKeyword.empty()) outKeyword = kw;
+                    break;
+                }
+            } else {
+                bool kwAscii = IsAsciiString(kw);
+                if (kwAscii) {
+                    if (sizeGuardForAscii && effectiveSize < 15.5) continue;
+                    if (ContainsSubstrCaseInsensitive(seg.decodedUtf8, kw) ||
+                        ContainsSubstrCaseInsensitive(seg.rawBytes, kw)) {
+                        segMatched = true;
+                        if (outKeyword.empty()) outKeyword = kw;
+                        break;
+                    }
+                } else {
+                    if (seg.decodedUtf8.find(kw) != std::string::npos ||
+                        KeywordInRun(seg.rawBytes, kw)) {
+                        segMatched = true;
+                        if (outKeyword.empty()) outKeyword = kw;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 只要有任何一段非空文字不含水印关键词，说明流内混有正文，整条流保留。
+        if (!segMatched) return false;
+    }
+
+    return nonEmptyCount > 0;
+}
+
+// T2-2: 校验页面流是否只包含 q / Q / cm / gs / Do（纯 XObject 包装流），并收集所有 Do 目标名称。
+static bool IsPureDoWrapperStream(const std::string &stm, CosObj pageResources,
+                                  std::vector<std::string> &outXObjNames,
+                                  bool &outHasInvisible) {
+    outXObjNames.clear();
+    outHasInvisible = false;
+    if (stm.empty()) return false;
+
+    std::string lastName;
+    size_t n = stm.size();
+    size_t i = 0;
+
+    while (i < n) {
+        char c = stm[i];
+        if (c == '%') {
+            while (i < n && stm[i] != '\r' && stm[i] != '\n') ++i;
+            continue;
+        }
+        if (std::isspace((unsigned char)c)) { ++i; continue; }
+        if (c == '/') {
+            ++i;
+            size_t start = i;
+            while (i < n && !IsPdfDelimOrSpace(stm[i])) ++i;
+            lastName = stm.substr(start, i - start);
+            continue;
+        }
+        // 纯 Do 包装流不应含字符串、数组或字典
+        if (c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}') {
+            return false;
+        }
+
+        size_t start = i;
+        while (i < n && !IsPdfDelimOrSpace(stm[i])) ++i;
+        std::string tok = stm.substr(start, i - start);
+
+        double numVal = 0.0;
+        if (ParsePdfNumber(tok, numVal)) continue;
+
+        if (tok == "q" || tok == "Q" || tok == "cm") {
+            continue;
+        } else if (tok == "gs") {
+            if (!lastName.empty() && ExtGStateNameHasLowOpacity(pageResources, lastName)) {
+                outHasInvisible = true;
+            }
+            lastName.clear();
+        } else if (tok == "Do") {
+            if (lastName.empty()) return false;
+            outXObjNames.push_back(lastName);
+            lastName.clear();
+        } else {
+            return false;
+        }
+    }
+
+    return !outXObjNames.empty();
+}
+
+// Direct CosArray stream removal for isolated watermark streams (WorkPDF Form XObject streams,
+// isolated pure watermark text streams, and pure Tiling Pattern watermark streams).
 // Bypasses PDPageSetPDEContent to preserve original streams and avoid Acrobat Error 16.
 static bool CleanCosWatermarkStreams(PDPage page, const CleanOptions &opts, CleanResult &outRes) {
     if (!page) return false;
@@ -907,11 +1174,20 @@ static bool CleanCosWatermarkStreams(PDPage page, const CleanOptions &opts, Clea
     ASInt32 numStreams = CosArrayLength(contentsObj);
     if (numStreams <= 1) return false;
 
+    // T2-3: 区分点选模式与一键清除模式的关键词来源，不混用。
     std::vector<std::string> searchKeywords;
-    if (opts.targetFingerprint.active && opts.targetFingerprint.type == kPDEText && !opts.targetFingerprint.textContent.empty()) {
-        searchKeywords.push_back(opts.targetFingerprint.textContent);
-    }
-    if (opts.removeKeywordText) {
+    bool sizeGuardForAscii = true;
+    bool allowInvisible = opts.removeTransparentText;
+    bool rawBytesOnly = false;
+
+    if (opts.targetFingerprint.active) {
+        if (opts.targetFingerprint.type == kPDEText && opts.targetFingerprint.textContent.size() >= 4) {
+            searchKeywords.push_back(opts.targetFingerprint.textContent);
+            sizeGuardForAscii = false;
+            allowInvisible = true;
+            rawBytesOnly = true;
+        }
+    } else if (opts.removeKeywordText) {
         for (const auto &kw : opts.watermarkKeywords) {
             searchKeywords.push_back(kw);
         }
@@ -944,7 +1220,7 @@ static bool CleanCosWatermarkStreams(PDPage page, const CleanOptions &opts, Clea
         std::string stmData = ReadCosStreamText(stmObj);
         if (stmData.empty() || stmData.size() > 4096) continue;
 
-        // 0. Pure Tiling Pattern watermark stream check (strict whitelist)
+        // 0. Pure Tiling Pattern watermark stream check (strict whitelist, unchanged)
         if (!wmPatNames.empty() && IsPureWatermarkPatternStream(stmData, wmPatNames)) {
             CosArrayRemoveNth(contentsObj, i);
             anyRemoved = true;
@@ -956,49 +1232,51 @@ static bool CleanCosWatermarkStreams(PDPage page, const CleanOptions &opts, Clea
 
         if (searchKeywords.empty() || stmData.size() > 2048) continue;
 
-        // Skip if stream draws images or complex page elements
-        if (stmData.find("/Image") != std::string::npos || stmData.find("BI\n") != std::string::npos) {
-            continue;
-        }
-
         bool isWatermark = false;
+        std::string matchedKw;
 
-        // 1. Direct keyword match
-        for (const auto &kw : searchKeywords) {
-            if (ContainsSubstrCaseInsensitive(stmData, kw)) {
-                isWatermark = true;
-                break;
-            }
-        }
-
-        // 2. Check XObject invocation
-        if (!isWatermark && CosObjGetType(xobjDict) == CosDict) {
-            size_t pos = 0;
-            while ((pos = stmData.find(" Do", pos)) != std::string::npos) {
-                if (pos > 0) {
-                    size_t slashPos = stmData.rfind('/', pos);
-                    if (slashPos != std::string::npos && slashPos < pos) {
-                        std::string xname = stmData.substr(slashPos + 1, pos - (slashPos + 1));
-                        while (!xname.empty() && (xname.back() == ' ' || xname.back() == '\t' || xname.back() == '\r' || xname.back() == '\n')) {
-                            xname.pop_back();
-                        }
-                        if (!xname.empty()) {
-                            CosObj targetXObj = CosDictGet(xobjDict, ASAtomFromString(xname.c_str()));
-                            if (CosObjGetType(targetXObj) == CosStream) {
-                                std::string xdata = ReadCosStreamText(targetXObj);
-                                for (const auto &kw : searchKeywords) {
-                                    if (ContainsSubstrCaseInsensitive(xdata, kw)) {
-                                        isWatermark = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
+        // T2-1 & T2-2: 严格区分纯水印文字流与纯 Form XObject 包装流，绝不扫描图片像素或正文混写流。
+        if (StreamHasOperator(stmData, "Do")) {
+            std::vector<std::string> xobjNames;
+            bool wrapperInvisible = false;
+            if (CosObjGetType(xobjDict) == CosDict &&
+                IsPureDoWrapperStream(stmData, resObj, xobjNames, wrapperInvisible) &&
+                (!wrapperInvisible || allowInvisible)) {
+                bool allFormsAreWatermarks = true;
+                for (const auto &xname : xobjNames) {
+                    CosObj targetXObj = CosDictGet(xobjDict, ASAtomFromString(xname.c_str()));
+                    if (CosObjGetType(targetXObj) != CosStream) {
+                        allFormsAreWatermarks = false;
+                        break;
+                    }
+                    CosObj xDict = CosStreamDict(targetXObj);
+                    CosObj subtypeObj = CosDictGet(xDict, ASAtomFromString("Subtype"));
+                    // 仅允许 /Subtype /Form；/Image 或其他类型一律视为非水印，保留整条流。
+                    if (CosObjGetType(subtypeObj) != CosName ||
+                        CosNameValue(subtypeObj) != ASAtomFromString("Form")) {
+                        allFormsAreWatermarks = false;
+                        break;
+                    }
+                    CosObj formRes = CosDictGet(xDict, ASAtomFromString("Resources"));
+                    if (CosObjGetType(formRes) != CosDict) {
+                        formRes = resObj;
+                    }
+                    std::string xdata = ReadCosStreamText(targetXObj);
+                    if (!IsPureKeywordTextStream(xdata, formRes, searchKeywords,
+                                                 sizeGuardForAscii, allowInvisible,
+                                                 rawBytesOnly, 4096, matchedKw)) {
+                        allFormsAreWatermarks = false;
+                        break;
                     }
                 }
-                if (isWatermark) break;
-                pos += 3;
+                if (allFormsAreWatermarks) {
+                    isWatermark = true;
+                }
             }
+        } else {
+            isWatermark = IsPureKeywordTextStream(stmData, resObj, searchKeywords,
+                                                  sizeGuardForAscii, allowInvisible,
+                                                  rawBytesOnly, 2048, matchedKw);
         }
 
         if (isWatermark) {
@@ -1036,8 +1314,12 @@ CleanResult WatermarkService::cleanDocument(PDDoc pddoc, const CleanOptions &opt
 
     // Safety net covering every destructive entry point that runs the full
     // rule set (one-click clean and batch): snapshot the pristine document
-    // before touching it.
+    // before touching it. T5: 备份失败即停止修改，绝不无备份改动原文档。
     totalRes.backupPath = BackupDocumentToTemp(pddoc);
+    if (totalRes.backupPath.empty()) {
+        totalRes.backupFailed = true;
+        return totalRes;
+    }
 
     ASInt32 numPages = PDDocGetNumPages(pddoc);
 
@@ -1321,8 +1603,9 @@ std::vector<ASInt32> WatermarkService::getWatermarkTextRuns(PDEText text, const 
     // handled precisely via the manual point-and-click path instead (human
     // confirms what is deleted), keeping one-click clean conservative.
 
-    // Check fingerprint
-    if (opts.targetFingerprint.active && opts.targetFingerprint.type == kPDEText) {
+    // Check fingerprint (T3: 空指纹跳过比对，防止误匹配)
+    if (opts.targetFingerprint.active && opts.targetFingerprint.type == kPDEText &&
+        !opts.targetFingerprint.textContent.empty()) {
         for (ASInt32 r = 0; r < numRuns; ++r) {
             ASInt32 len = PDETextGetText(text, kPDETextRun, r, NULL);
             if (len > 0) {
@@ -1399,9 +1682,8 @@ std::vector<ASInt32> WatermarkService::getWatermarkTextRuns(PDEText text, const 
                 float combinedSize = baseSize * rawScale;
                 if (combinedSize > fontSize) fontSize = combinedSize;
 
-                // Check if this run is visually transparent (opacity < 0.05).
-                // A transparent text run matching a URL/watermark keyword is
-                // unmistakably a hidden link watermark regardless of font size.
+                // T4: 隐形文字（RenderMode=3 或填充透明度 < 0.05，常见于扫描件 OCR 层）
+                // 在“清除透明/隐形文字”开关关闭时一律保护，跳过全部关键词与底部页脚判定。
                 bool isInvisibleRun = (tState.renderMode == 3);
                 if (!isInvisibleRun) {
                     PDEGraphicState gState;
@@ -1411,6 +1693,9 @@ std::vector<ASInt32> WatermarkService::getWatermarkTextRuns(PDEText text, const 
                         float opFill = ASFixedToFloat(PDEExtGStateGetOpacityFill(gState.extGState));
                         if (opFill < 0.05f) isInvisibleRun = true;
                     }
+                }
+                if (isInvisibleRun && !opts.removeTransparentText) {
+                    continue;
                 }
 
                 // A run whose bytes are all ASCII holds real characters.
@@ -1902,18 +2187,18 @@ CleanResult WatermarkService::executeContainerPlan(ASInt32 pageIndex, PDEElement
         
         for (const auto& cand : plan) {
             if (cand.selected && cand.pageIndex == pageIndex && cand.elemType == elemType) {
-                // Match bounding box (try localBBox first for containers, or cand.bbox)
-                bool matchLocal = (std::fabs(ASFixedToFloat(cand.localBBox.left) - ASFixedToFloat(bbox.left)) < 1.0f &&
+                // T1-2: 容器内元素只按元素自身的 localBBox 比对，绝不用 cand.bbox（容器外框），
+                // 避免误删容器内与容器等大的整页扫描底图；顶层候选的 localBBox 为全 0，自动跳过。
+                bool hasLocalBBox = (cand.localBBox.right > cand.localBBox.left &&
+                                     cand.localBBox.top > cand.localBBox.bottom);
+                bool matchLocal = hasLocalBBox &&
+                                  (std::fabs(ASFixedToFloat(cand.localBBox.left) - ASFixedToFloat(bbox.left)) < 1.0f &&
                                    std::fabs(ASFixedToFloat(cand.localBBox.bottom) - ASFixedToFloat(bbox.bottom)) < 1.0f &&
                                    std::fabs(ASFixedToFloat(cand.localBBox.right) - ASFixedToFloat(bbox.right)) < 1.0f &&
                                    std::fabs(ASFixedToFloat(cand.localBBox.top) - ASFixedToFloat(bbox.top)) < 1.0f);
-                bool matchDirect = (std::fabs(ASFixedToFloat(cand.bbox.left) - ASFixedToFloat(bbox.left)) < 1.0f &&
-                                    std::fabs(ASFixedToFloat(cand.bbox.bottom) - ASFixedToFloat(bbox.bottom)) < 1.0f &&
-                                    std::fabs(ASFixedToFloat(cand.bbox.right) - ASFixedToFloat(bbox.right)) < 1.0f &&
-                                    std::fabs(ASFixedToFloat(cand.bbox.top) - ASFixedToFloat(bbox.top)) < 1.0f);
-                if (matchLocal || matchDirect) {
-                    
+                if (matchLocal) {
                     std::string matchType, kw;
+                    // T1-1: 容器内只允许删除叶子元素（文字/路径/图片），禁止整块删除嵌套 Form/Group/Container。
                     if (elemType == kPDEText) {
                         std::vector<ASInt32> runs = WatermarkService::getWatermarkTextRuns((PDEText)elem, opts, cropBox, matchType, kw);
                         if (!runs.empty()) {
@@ -1925,9 +2210,11 @@ CleanResult WatermarkService::executeContainerPlan(ASInt32 pageIndex, PDEElement
                             }
                             res.totalRemoved++;
                         }
-                    } else {
+                    } else if (elemType == kPDEPath || elemType == kPDEImage) {
                         PDEContentRemoveElem(inner, i);
                         res.totalRemoved++;
+                    } else {
+                        WmDiagLog("executeContainerPlan: refused to delete non-leaf elemType=%d on page=%d", elemType, pageIndex);
                     }
                     break;
                 }
@@ -1999,6 +2286,8 @@ CleanResult WatermarkService::executePlan(PDDoc pddoc, const std::vector<Waterma
                             std::fabs(ASFixedToFloat(cand.bbox.top) - ASFixedToFloat(bbox.top)) < 1.0f) {
                             
                             std::string matchType, kw;
+                            // T1-1: 顶层执行计划只允许删除叶子元素（文字/路径/图片）或已确认的
+                            // 标准水印标记块，绝不允许整块删除 Form/Group/普通 Container，防止整页丢失。
                             if (elemType == kPDEText) {
                                 std::vector<ASInt32> runs = WatermarkService::getWatermarkTextRuns((PDEText)elem, opts, cropBox, matchType, kw);
                                 if (!runs.empty()) {
@@ -2011,15 +2300,20 @@ CleanResult WatermarkService::executePlan(PDDoc pddoc, const std::vector<Waterma
                                     res.totalRemoved++;
                                     changed = true;
                                 }
-                            } else if (elemType == kPDEContainer && opts.targetFingerprint.active && opts.targetFingerprint.isWatermarkMarked) {
+                            } else if (elemType == kPDEPath || elemType == kPDEImage) {
+                                PDEContentRemoveElem(content, i);
+                                res.totalRemoved++;
+                                changed = true;
+                            } else if (elemType == kPDEContainer &&
+                                       opts.targetFingerprint.active &&
+                                       opts.targetFingerprint.isWatermarkMarked &&
+                                       WatermarkService::isWatermarkMarkedContainer(elem)) {
                                 PDEContentRemoveElem(content, i);
                                 res.totalRemoved++;
                                 res.removedTargetFingers++;
                                 changed = true;
                             } else {
-                                PDEContentRemoveElem(content, i);
-                                res.totalRemoved++;
-                                changed = true;
+                                WmDiagLog("executePlan: refused to delete non-leaf elemType=%d on page=%d", elemType, p);
                             }
                             break;
                         }
@@ -2051,8 +2345,12 @@ WhiteoutResult WatermarkService::applyWhiteoutPatch(PDDoc pddoc, const ASFixedRe
     ASInt32 numPages = PDDocGetNumPages(pddoc);
     if (numPages <= 0) return res;
 
-    // 1. Create safety backup copy before modifying the document
+    // 1. Create safety backup copy before modifying the document (T5: 备份失败即停止)
     res.backupPath = BackupDocumentToTemp(pddoc);
+    if (res.backupPath.empty()) {
+        res.backupFailed = true;
+        return res;
+    }
 
     // 2. Obtain reference page geometry for relative coordinate calculations
     ASFixedRect refCropBox;

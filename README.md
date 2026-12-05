@@ -132,3 +132,4 @@
 | v1.9.0 | 支持 Form XObject 内部隐形/URL水印透视扫描，支持点选穿透背景大图与 OCR 隐形文本精准命中 Form 水印 |
 | v1.9.1 | CosArray 流级无损移除独立水印流（根除 Error 16 报错），实现 AdjustCursor 阻止 Acrobat URL 热区拦截点选 |
 | v1.10.0 | 支持 `/ToUnicode` CMap 解码与 Tiling Pattern 隐身文字水印物理清除及 `/Resources/Pattern` 清理；修复单流页面 ASCII 关键词误判、`PDETextGetTextMatrix` 真实字号计算、重复 Run 越界及点选去重误丢问题；批量保存升级为垃圾回收模式 |
+| v1.10.1 | 误删风险修复：点选不再整块删除 Form/分组、容器内按元素自身位置比对、全类型高危确认；收紧整条内容流删除（纯水印文字流判定 + 字号守卫 + 不再扫描图片数据）；文字指纹严格比对；隐形 OCR 文字默认保护；备份失败即停止；批量清理使用当前设置并逐文件隔离异常 |

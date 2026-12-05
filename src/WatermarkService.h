@@ -120,6 +120,8 @@ struct CleanResult {
     // Path of the pre-modification backup copy in %TEMP% (empty when the
     // backup could not be created). Informational; add() does not merge it.
     std::wstring backupPath;
+    // T5: 备份失败标志（add() 不合并），为 true 时说明未对文档做任何修改。
+    bool backupFailed = false;
 
     void add(const CleanResult& other) {
         totalRemoved += other.totalRemoved;
@@ -138,6 +140,7 @@ struct WhiteoutResult {
     int pagesPatched = 0;
     std::wstring backupPath;
     bool success = false;
+    bool backupFailed = false;
 };
 
 class WatermarkService {

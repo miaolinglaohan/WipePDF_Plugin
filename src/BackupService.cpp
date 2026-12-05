@@ -214,8 +214,16 @@ std::wstring BackupService::CreateBackup(PDDoc pddoc, const std::wstring &docNam
     ASTextDestroy(diText);
     if (!backupPathName) return std::wstring();
 
-    PDDocSave(pddoc, (PDSaveFull | PDSaveCopy), backupPathName, ASGetDefaultFileSys(), NULL, NULL);
+    // T5: 用 DURING/HANDLER 仅包裹 PDDocSave（不构造/修改 C++ 对象），异常时返回空串由调用方中止修改。
+    bool saveOk = false;
+    DURING
+        PDDocSave(pddoc, (PDSaveFull | PDSaveCopy), backupPathName, ASGetDefaultFileSys(), NULL, NULL);
+        saveOk = true;
+    HANDLER
+        saveOk = false;
+    END_HANDLER
     ASFileSysReleasePath(ASGetDefaultFileSys(), backupPathName);
+    if (!saveOk) return std::wstring();
 
     // Verify file exists on disk
     DWORD attrs = GetFileAttributesW(backupPath.c_str());

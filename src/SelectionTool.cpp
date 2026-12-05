@@ -407,7 +407,13 @@ bool SelectionTool::HandleBoxDrag(AVPageView pageView, const AVDevRect &dragRect
     AVPageViewInvalidateRect(pageView, NULL);
     AVPageViewDrawNow(pageView);
 
-    if (result.success) {
+    if (result.backupFailed) {
+        MessageBoxW(NULL,
+            L"安全备份创建失败，为保护您的文档，本次没有做任何修改。\n"
+            L"请检查磁盘空间或临时目录（%TEMP%）是否可写后重试。",
+            L"WipePDF 备份失败", MB_OK | MB_ICONERROR);
+        return false;
+    } else if (result.success) {
         std::wstring fin = L"区域涂白遮盖完成！\n\n";
         fin += L"已在 " + std::to_wstring(result.pagesPatched) + L" 个页面成功覆盖无损纯白遮罩。\n";
         fin += L"水印已消除，页面底图画质 100% 保持无损无衰减。\n\n";
@@ -544,15 +550,15 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
                 hit.priority = isFullPagePath ? 15 : 30; // Let text/small elements win over full-page pattern overlays
                 hits.push_back(hit);
             } else if (elemType == kPDEText) {
+                // T3: 读不到文字内容时视为不可点选，不加入 hits，避免产生空指纹。
+                ASInt32 len = PDETextGetText((PDEText)elem, kPDETextRun, 0, NULL);
+                if (len <= 0) continue;
+
+                std::string buf(len, '\0');
+                PDETextGetText((PDEText)elem, kPDETextRun, 0, (ASUns8*)&buf[0]);
                 hit.fp.active = true;
                 hit.fp.type = kPDEText;
-
-                ASInt32 len = PDETextGetText((PDEText)elem, kPDETextRun, 0, NULL);
-                if (len > 0) {
-                    std::string buf(len, '\0');
-                    PDETextGetText((PDEText)elem, kPDETextRun, 0, (ASUns8*)&buf[0]);
-                    hit.fp.textContent = buf;
-                }
+                hit.fp.textContent = buf;
 
                 PDETextState tState;
                 memset(&tState, 0, sizeof(tState));
@@ -612,6 +618,16 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
             }
         }
         if (!hitIncluded) {
+            // T1-3: 点中组合对象（Form/Container/Group）且扫描未能精确定位到具体子元素时，
+            // 严禁补 DirectHit（否则会高亮或误删整个组合对象），改为提示用户改用框选涂白。
+            if (clickedType == kPDEForm || clickedType == kPDEContainer || clickedType == kPDEGroup) {
+                ClearHighlight(pageView);
+                MessageBoxW(NULL,
+                    L"未能精确定位您点击的水印元素（它位于一个组合对象内部），为避免误删，本次没有做任何修改。\n"
+                    L"建议：按住鼠标左键拖动拉框，使用“框选涂白遮盖”处理该区域。",
+                    L"WipePDF 提示", MB_OK | MB_ICONINFORMATION);
+                return false;
+            }
             wipepdf::WatermarkCandidate cHit;
             cHit.pageIndex = pageIndex;
             cHit.bbox = hitPageBBox;
@@ -672,11 +688,17 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
         msg += L"  - 占页位置：水平 " + std::to_wstring((int)(fp.relX * 100)) + L"%，垂直 " + std::to_wstring((int)(fp.relY * 100)) + L"%\n";
         msg += L"  - 占页宽度：" + std::to_wstring((int)(fp.relW * 100)) + L"%，占页高度：" + std::to_wstring((int)(fp.relH * 100)) + L"%\n";
 
-        bool fullPageRisk = (fp.type == kPDEImage && fp.relW > 0.6f && fp.relH > 0.6f);
+        // T1-4: 整页高危警告覆盖所有元素类型（不限于图片），防止大范围对象被误删。
+        bool fullPageRisk = (fp.relW > 0.6f && fp.relH > 0.6f);
         if (fullPageRisk) {
-            msg += L"\n⚠️ 注意：该元素是整页扫描底图/背景图片（底图融合水印）。\n"
-                   L"若直接删除该底图会导致页面正文内容全部丢失！\n"
-                   L"💡 推荐方案：请使用当前工具，按住鼠标左键【拖动拉框】框选水印区域进行纯白遮盖。\n";
+            if (fp.type == kPDEImage) {
+                msg += L"\n⚠️ 注意：该元素是整页扫描底图/背景图片（底图融合水印）。\n"
+                       L"若直接删除该底图会导致页面正文内容全部丢失！\n"
+                       L"💡 推荐方案：请使用当前工具，按住鼠标左键【拖动拉框】框选水印区域进行纯白遮盖。\n";
+            } else {
+                msg += L"\n⚠️ 注意：该目标覆盖了页面大部分区域，删除可能导致大面积内容丢失！\n"
+                       L"💡 推荐方案：请使用当前工具，按住鼠标左键【拖动拉框】框选水印区域进行纯白遮盖。\n";
+            }
         }
 
         msg += L"\n全篇文档共匹配到 " + std::to_wstring(candidates.size()) + L" 处同款水印元素。\n\n";
@@ -689,21 +711,29 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
         if (choice == IDYES) {
             if (fullPageRisk) {
                 int again = MessageBoxW(NULL,
-                    L"⚠️ 严重警告：您命中的是整页背景图/扫描底图！\n\n"
-                    L"该水印已与底图完全融合为一体，直接删除底图会导致页面正文全部丢失！\n\n"
+                    L"⚠️ 严重警告：该目标覆盖了页面大部分区域！\n\n"
+                    L"直接删除该目标可能导致页面大面积正文内容丢失！\n\n"
                     L"💡 推荐操作：\n"
-                    L"点击【否】返回，然后用鼠标【按住左键拖动拉框】直接框选水印文字区域，\n"
-                    L"系统会自动进行【全文档无损纯白遮盖】（绝对不伤害正文底图）！\n\n"
-                    L"您是否仍要强制删除整个底图？",
-                    L"WipePDF 底图融合水印提示", MB_YESNO | MB_ICONWARNING);
+                    L"点击【否】返回，然后用鼠标【按住左键拖动拉框】直接框选水印区域，\n"
+                    L"系统会自动进行【全文档无损纯白遮盖】（绝对不伤害正文内容）！\n\n"
+                    L"您是否仍要强制删除该目标？",
+                    L"WipePDF 高危删除二次确认", MB_YESNO | MB_ICONWARNING);
                 if (again != IDYES) {
                     ClearHighlight(pageView);
                     return false;
                 }
             }
 
-            // Safety backup
+            // Safety backup (T5: 备份失败即停止修改，不调用 executePlan)
             std::wstring backupPath = wipepdf::WatermarkService::BackupDocumentToTemp(pdDoc);
+            if (backupPath.empty()) {
+                ClearHighlight(pageView);
+                MessageBoxW(NULL,
+                    L"安全备份创建失败，为保护您的文档，本次没有做任何修改。\n"
+                    L"请检查磁盘空间或临时目录（%TEMP%）是否可写后重试。",
+                    L"WipePDF 备份失败", MB_OK | MB_ICONERROR);
+                return false;
+            }
 
             // Execute removal plan
             wipepdf::CleanResult cleanRes = wipepdf::WatermarkService::executePlan(pdDoc, g_State.candidates, opts);
