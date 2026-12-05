@@ -603,7 +603,7 @@ static bool ParsePdfNumber(const std::string &tok, double &outVal) {
 }
 
 // Segment-level text extractor shared by Pattern analysis and T2-1 IsPureKeywordTextStream.
-// Tracks active font (/ToUnicode), Tf font size, Tm scale, 3 Tr, and ExtGState /ca <= 0.05.
+// Tracks active font (/ToUnicode), Tf font size, Tm scale, and 3 Tr (outHasInvisible = render mode 3 only).
 static void ExtractStreamTextSegments(CosObj resources, const std::string &stm,
                                       std::vector<StreamTextSegment> &outSegments,
                                       bool &outHasTextShow,
@@ -719,11 +719,10 @@ static void ExtractStreamTextSegments(CosObj resources, const std::string &stm,
                 curTmScale = (sx > sy) ? sx : sy;
             }
         } else if (tok == "Tr") {
+            // v1.10.2: 只有渲染模式 3（OCR 文字层的惯用隐藏方式）才算“需保护的隐形文字”。
+            // 透明度为 0 的文字（如 111.pdf 中鼠标悬停会触发链接的隐形网址水印）不在此列，
+            // 按普通文字处理：仍须通过“整条流只有水印文字 + 关键词 + 字号 >= 15.5pt”的检查。
             if (!numStack.empty() && (int)std::llround(numStack.back()) == 3) {
-                outHasInvisible = true;
-            }
-        } else if (tok == "gs") {
-            if (!lastName.empty() && ExtGStateNameHasLowOpacity(resources, lastName)) {
                 outHasInvisible = true;
             }
         } else if (tok == "BT") {
@@ -1240,8 +1239,10 @@ static bool CleanCosWatermarkStreams(PDPage page, const CleanOptions &opts, Clea
             std::vector<std::string> xobjNames;
             bool wrapperInvisible = false;
             if (CosObjGetType(xobjDict) == CosDict &&
-                IsPureDoWrapperStream(stmData, resObj, xobjNames, wrapperInvisible) &&
-                (!wrapperInvisible || allowInvisible)) {
+                IsPureDoWrapperStream(stmData, resObj, xobjNames, wrapperInvisible)) {
+                // v1.10.2: 包装流上的低透明度 gs 不再单独阻止删除（只认渲染模式 3 为需保护的隐形文字），
+                // 被调用的 Form 仍须逐个通过 IsPureKeywordTextStream 的纯水印 + 字号检查。
+                (void)wrapperInvisible;
                 bool allFormsAreWatermarks = true;
                 for (const auto &xname : xobjNames) {
                     CosObj targetXObj = CosDictGet(xobjDict, ASAtomFromString(xname.c_str()));
@@ -1682,21 +1683,25 @@ std::vector<ASInt32> WatermarkService::getWatermarkTextRuns(PDEText text, const 
                 float combinedSize = baseSize * rawScale;
                 if (combinedSize > fontSize) fontSize = combinedSize;
 
-                // T4: 隐形文字（RenderMode=3 或填充透明度 < 0.05，常见于扫描件 OCR 层）
-                // 在“清除透明/隐形文字”开关关闭时一律保护，跳过全部关键词与底部页脚判定。
-                bool isInvisibleRun = (tState.renderMode == 3);
-                if (!isInvisibleRun) {
+                // T4 / v1.10.2: 渲染模式 3（扫描件 OCR 文字层的惯用隐藏方式）在“清除透明/隐形文字”
+                // 开关关闭时一律保护，跳过全部关键词与底部页脚判定。
+                // 透明度 < 0.05 的文字（如隐形网址链接水印）不再整体保护，按普通文字处理：
+                // 只有开关开启时才享有“免字号检查”，关闭时必须满足 >= 15.5pt 的字号守卫。
+                bool isRenderMode3 = (tState.renderMode == 3);
+                bool isLowOpacityRun = false;
+                if (!isRenderMode3) {
                     PDEGraphicState gState;
                     memset(&gState, 0, sizeof(gState));
                     PDETextGetGState(text, kPDETextRun, r, &gState, sizeof(gState));
                     if (gState.extGState != NULL) {
                         float opFill = ASFixedToFloat(PDEExtGStateGetOpacityFill(gState.extGState));
-                        if (opFill < 0.05f) isInvisibleRun = true;
+                        if (opFill < 0.05f) isLowOpacityRun = true;
                     }
                 }
-                if (isInvisibleRun && !opts.removeTransparentText) {
+                if (isRenderMode3 && !opts.removeTransparentText) {
                     continue;
                 }
+                bool isInvisibleRun = opts.removeTransparentText && (isRenderMode3 || isLowOpacityRun);
 
                 // A run whose bytes are all ASCII holds real characters.
                 // CID/subset-font glyph codes contain high bytes; URL keyword
@@ -1710,7 +1715,7 @@ std::vector<ASInt32> WatermarkService::getWatermarkTextRuns(PDEText text, const 
                 // URL / scanner-brand keywords. Visible ASCII keywords (URLs) only
                 // match at watermark sizes (>= 15.5pt) so small body-text URLs
                 // are never removed; invisible/transparent URL runs bypass the size
-                // floor because normal body URLs are never 0% opaque.
+                // floor only when the user enabled removeTransparentText.
                 bool runMatched = false;
                 for (const auto &kw : opts.watermarkKeywords) {
                     bool kwAscii = IsAsciiString(kw);
