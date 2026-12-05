@@ -88,6 +88,9 @@ struct WatermarkCandidate {
     ASInt32 pageIndex = 0;
     ASFixedRect bbox = {0,0,0,0};      // Page-space bbox for view highlight
     ASFixedRect localBBox = {0,0,0,0}; // Container-local bbox for precise deletion
+    // v1.10.4: 顶层文字候选按“文字段(run)”给出高亮框 bbox；删除时用所属文字对象的外框 elemBBox 定位。
+    // 全 0 表示未设置，此时删除定位沿用 bbox。
+    ASFixedRect elemBBox = {0,0,0,0};
     bool selected = true;
     std::string matchType;
     std::string matchKeyword;

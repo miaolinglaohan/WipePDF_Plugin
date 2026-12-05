@@ -461,6 +461,7 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
     PDEElement clickedElem = NULL;
     ASInt32 clickedType = -1;
     ASFixedRect hitPageBBox = {0, 0, 0, 0};
+    ASFixedRect hitElemBBox = {0, 0, 0, 0};
     
     TargetFingerprint fp;
 
@@ -468,6 +469,7 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
         PDEElement elem = NULL;
         ASInt32 type = -1;
         ASFixedRect bbox = {0, 0, 0, 0};
+        ASFixedRect elemBBox = {0, 0, 0, 0}; // v1.10.4: 文字命中时为所属文字对象外框
         TargetFingerprint fp;
         int priority = 0;
     };
@@ -550,19 +552,54 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
                 hit.priority = isFullPagePath ? 15 : 30; // Let text/small elements win over full-page pattern overlays
                 hits.push_back(hit);
             } else if (elemType == kPDEText) {
+                // v1.10.4: 一个文字对象可能含多段文字(run)，分散在页面各处（如 111.pdf 第 1 页
+                // 3 个隐形网址同在一个文字块，对象外框几乎占满整页）。只认鼠标真正落在其中的那一段：
+                // 取包含点击点的最小 run，用它的内容做指纹、用它的外框做高亮与位置。
+                ASInt32 numRuns = PDETextGetNumRuns((PDEText)elem);
+                ASInt32 hitRun = -1;
+                float hitRunArea = 0.0f;
+                ASFixedRect runBBox = {0, 0, 0, 0};
+                for (ASInt32 r = 0; r < numRuns; ++r) {
+                    ASFixedRect rb;
+                    memset(&rb, 0, sizeof(rb));
+                    PDETextGetBBox((PDEText)elem, kPDETextRun, r, &rb);
+                    if (pagePt.h >= rb.left && pagePt.h <= rb.right &&
+                        pagePt.v >= rb.bottom && pagePt.v <= rb.top) {
+                        float area = ASFixedToFloat(rb.right - rb.left) * ASFixedToFloat(rb.top - rb.bottom);
+                        if (hitRun < 0 || area < hitRunArea) {
+                            hitRun = r;
+                            hitRunArea = area;
+                            runBBox = rb;
+                        }
+                    }
+                }
+                if (hitRun < 0) continue; // 点在文字对象外框内，但不在任何一段文字上
+
                 // T3: 读不到文字内容时视为不可点选，不加入 hits，避免产生空指纹。
-                ASInt32 len = PDETextGetText((PDEText)elem, kPDETextRun, 0, NULL);
+                ASInt32 len = PDETextGetText((PDEText)elem, kPDETextRun, hitRun, NULL);
                 if (len <= 0) continue;
 
                 std::string buf(len, '\0');
-                PDETextGetText((PDEText)elem, kPDETextRun, 0, (ASUns8*)&buf[0]);
+                PDETextGetText((PDEText)elem, kPDETextRun, hitRun, (ASUns8*)&buf[0]);
                 hit.fp.active = true;
                 hit.fp.type = kPDEText;
                 hit.fp.textContent = buf;
 
+                hit.elemBBox = bbox;
+                hit.bbox = runBBox;
+                float rw = ASFixedToFloat(runBBox.right - runBBox.left);
+                float rh = ASFixedToFloat(runBBox.top - runBBox.bottom);
+                hit.fp.relX = ASFixedToFloat((runBBox.left + runBBox.right) / 2) / pageW;
+                hit.fp.relY = ASFixedToFloat((runBBox.bottom + runBBox.top) / 2) / pageH;
+                hit.fp.relW = rw / pageW;
+                hit.fp.relH = rh / pageH;
+                DiagLog("  text hit run=%d/%d runBBox=(%.1f,%.1f)-(%.1f,%.1f)", hitRun, numRuns,
+                        ASFixedToFloat(runBBox.left), ASFixedToFloat(runBBox.bottom),
+                        ASFixedToFloat(runBBox.right), ASFixedToFloat(runBBox.top));
+
                 PDETextState tState;
                 memset(&tState, 0, sizeof(tState));
-                PDETextGetTextState((PDEText)elem, kPDETextRun, 0, &tState, sizeof(tState));
+                PDETextGetTextState((PDEText)elem, kPDETextRun, hitRun, &tState, sizeof(tState));
                 bool isRenderMode3 = (tState.renderMode == 3);
                 hit.priority = isRenderMode3 ? 10 : 30; // Visible text: 30; Invisible OCR text: 10
                 hits.push_back(hit);
@@ -577,6 +614,7 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
         clickedElem = hits[0].elem;
         clickedType = hits[0].type;
         hitPageBBox = hits[0].bbox;
+        hitElemBBox = hits[0].elemBBox;
         fp = hits[0].fp;
         DiagLog("  Selected best hit: type=%d priority=%d bbox=(%.1f,%.1f)-(%.1f,%.1f)",
                 clickedType, hits[0].priority,
@@ -631,6 +669,7 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
             wipepdf::WatermarkCandidate cHit;
             cHit.pageIndex = pageIndex;
             cHit.bbox = hitPageBBox;
+            cHit.elemBBox = hitElemBBox;
             cHit.selected = true;
             cHit.matchType = "DirectHit";
             cHit.elemType = clickedType;

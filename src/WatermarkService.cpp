@@ -2184,7 +2184,27 @@ std::vector<WatermarkCandidate> WatermarkService::scanDocument(PDDoc pddoc, cons
                 bool matched = false;
                 if (elemType == kPDEText) {
                     std::vector<ASInt32> runs = WatermarkService::getWatermarkTextRuns((PDEText)elem, opts, cropBox, matchType, kw);
-                    matched = !runs.empty();
+                    // v1.10.4: 顶层文字按“段(run)”逐个出候选：高亮框是该段自身外框，
+                    // 删除时用文字对象外框 elemBBox 定位、仍只删匹配的段。避免多段分散的文字对象整页被框。
+                    if (!runs.empty()) {
+                        ASFixedRect elemBox;
+                        PDEElementGetBBox(elem, &elemBox);
+                        for (ASInt32 r : runs) {
+                            ASFixedRect rb;
+                            memset(&rb, 0, sizeof(rb));
+                            PDETextGetBBox((PDEText)elem, kPDETextRun, r, &rb);
+                            if (rb.right <= rb.left || rb.top <= rb.bottom) rb = elemBox;
+                            WatermarkCandidate cand;
+                            cand.pageIndex = p;
+                            cand.bbox = rb;
+                            cand.elemBBox = elemBox;
+                            cand.selected = true;
+                            cand.matchType = matchType;
+                            cand.matchKeyword = kw;
+                            cand.elemType = elemType;
+                            candidates.push_back(cand);
+                        }
+                    }
                 } else if (elemType == kPDEPath) {
                     matched = WatermarkService::isWatermarkPath((PDEPath)elem, opts, cropBox, matchType);
                 } else if (elemType == kPDEImage) {
@@ -2266,7 +2286,7 @@ CleanResult WatermarkService::executeContainerPlan(ASInt32 pageIndex, PDEElement
                             if (PDETextGetNumRuns((PDEText)elem) == 0) {
                                 PDEContentRemoveElem(inner, i);
                             }
-                            res.totalRemoved++;
+                            res.totalRemoved += (int)runs.size(); // v1.10.4: 按实删段数计数
                         }
                     } else if (elemType == kPDEPath || elemType == kPDEImage) {
                         PDEContentRemoveElem(inner, i);
@@ -2338,10 +2358,14 @@ CleanResult WatermarkService::executePlan(PDDoc pddoc, const std::vector<Waterma
                 
                 for (const auto& cand : plan) {
                     if (cand.selected && cand.pageIndex == p && cand.elemType == elemType) {
-                        if (std::fabs(ASFixedToFloat(cand.bbox.left) - ASFixedToFloat(bbox.left)) < 1.0f &&
-                            std::fabs(ASFixedToFloat(cand.bbox.bottom) - ASFixedToFloat(bbox.bottom)) < 1.0f &&
-                            std::fabs(ASFixedToFloat(cand.bbox.right) - ASFixedToFloat(bbox.right)) < 1.0f &&
-                            std::fabs(ASFixedToFloat(cand.bbox.top) - ASFixedToFloat(bbox.top)) < 1.0f) {
+                        // v1.10.4: 文字候选的 bbox 是段外框，定位元素要用 elemBBox（未设置时沿用 bbox）
+                        bool hasElemBox = (cand.elemBBox.right > cand.elemBBox.left &&
+                                           cand.elemBBox.top > cand.elemBBox.bottom);
+                        const ASFixedRect &mb = hasElemBox ? cand.elemBBox : cand.bbox;
+                        if (std::fabs(ASFixedToFloat(mb.left) - ASFixedToFloat(bbox.left)) < 1.0f &&
+                            std::fabs(ASFixedToFloat(mb.bottom) - ASFixedToFloat(bbox.bottom)) < 1.0f &&
+                            std::fabs(ASFixedToFloat(mb.right) - ASFixedToFloat(bbox.right)) < 1.0f &&
+                            std::fabs(ASFixedToFloat(mb.top) - ASFixedToFloat(bbox.top)) < 1.0f) {
                             
                             std::string matchType, kw;
                             // T1-1: 顶层执行计划只允许删除叶子元素（文字/路径/图片）或已确认的
@@ -2355,7 +2379,7 @@ CleanResult WatermarkService::executePlan(PDDoc pddoc, const std::vector<Waterma
                                     if (PDETextGetNumRuns((PDEText)elem) == 0) {
                                         PDEContentRemoveElem(content, i);
                                     }
-                                    res.totalRemoved++;
+                                    res.totalRemoved += (int)runs.size(); // v1.10.4: 按实删段数计数
                                     changed = true;
                                 }
                             } else if (elemType == kPDEPath || elemType == kPDEImage) {
