@@ -227,25 +227,36 @@ std::wstring WatermarkService::BackupDocumentToTemp(PDDoc pddoc) {
     return BackupService::CreateBackup(pddoc);
 }
 
-// Safely read up to 64KB of decoded text from a CosStream
-static std::string ReadCosStreamText(CosObj stmObj) {
+// Safely read up to maxRead bytes of decoded data from a CosStream.
+// v1.10.5: outComplete（可选）为 true 表示整条流都已读完、没有被截断，也没有读取出错；
+// 只有完整读到的流才允许被改写。
+static std::string ReadCosStreamTextEx(CosObj stmObj, ASTCount maxRead, bool *outComplete) {
+    if (outComplete) *outComplete = false;
     if (CosObjGetType(stmObj) != CosStream) return std::string();
 
-    char *rawBuf = NULL;
-    ASTCount totalBytes = 0;
+    char * volatile rawBuf = NULL;
+    volatile ASTCount totalBytes = 0;
+    volatile bool complete = false;
 
     DURING
         ASStm stm = CosStreamOpenStm(stmObj, cosOpenFiltered);
         if (stm) {
-            const ASTCount maxRead = 65536;
             rawBuf = (char*)ASmalloc(maxRead + 1);
             if (rawBuf) {
                 ASTCount bytesRead = 0;
-                while (totalBytes < maxRead && 
-                      (bytesRead = ASStmRead(rawBuf + totalBytes, 1, maxRead - totalBytes, stm)) > 0) {
-                    totalBytes += bytesRead;
+                ASTCount got = 0;
+                while (got < maxRead &&
+                      (bytesRead = ASStmRead(rawBuf + got, 1, maxRead - got, stm)) > 0) {
+                    got += bytesRead;
                 }
-                rawBuf[totalBytes] = '\0';
+                rawBuf[got] = '\0';
+                totalBytes = got;
+                if (got < maxRead) {
+                    complete = true;
+                } else {
+                    char extra;
+                    complete = (ASStmRead(&extra, 1, 1, stm) == 0);
+                }
             }
             ASStmClose(stm);
         }
@@ -255,6 +266,7 @@ static std::string ReadCosStreamText(CosObj stmObj) {
             rawBuf = NULL;
         }
         totalBytes = 0;
+        complete = false;
     END_HANDLER
 
     std::string result;
@@ -264,7 +276,13 @@ static std::string ReadCosStreamText(CosObj stmObj) {
     } else if (rawBuf) {
         ASfree(rawBuf);
     }
+    if (outComplete) *outComplete = complete;
     return result;
+}
+
+// Safely read up to 64KB of decoded text from a CosStream
+static std::string ReadCosStreamText(CosObj stmObj) {
+    return ReadCosStreamTextEx(stmObj, 65536, nullptr);
 }
 
 // ============================================================================
@@ -1345,6 +1363,424 @@ static bool CleanCosWatermarkStreams(PDPage page, const CleanOptions &opts, Clea
     return false;
 }
 
+// ============================================================================
+// v1.10.5: 内容格式不规范页面的异常隔离与备用清理
+// 有些 PDF 的页面内容写法不规范（如“水印标记”与“保存/恢复绘图状态”交叉嵌套），
+// 屏幕显示没问题，但 Acrobat 逐项解析（PDE）时会报错 16。以前这个错误会中断整个清理。
+// ============================================================================
+
+// 获取页面 PDE 内容；Acrobat 无法解析时返回 NULL 并置 outFailed=true，绝不把异常抛给调用方。
+static PDEContent SafeAcquirePDEContent(PDPage page, ASInt32 pageIndex, const char *where, bool &outFailed) {
+    PDEContent volatile content = NULL;
+    volatile bool failed = false;
+    volatile ASInt32 err = 0;
+    DURING
+        content = PDPageAcquirePDEContent(page, gExtensionID);
+    HANDLER
+        failed = true;
+        err = ERRORCODE;
+        content = NULL;
+    END_HANDLER
+    outFailed = failed;
+    if (failed) {
+        WmDiagLog("%s: page %d content cannot be parsed by Acrobat (err=%d), skipped",
+                  where, (int)pageIndex + 1, (int)err);
+    }
+    return content;
+}
+
+// 写回页面 PDE 内容；失败返回 false（页面保持原样）。
+static bool SafeSetPDEContent(PDPage page, ASInt32 pageIndex, const char *where) {
+    volatile bool ok = false;
+    volatile ASInt32 err = 0;
+    DURING
+        PDPageSetPDEContent(page, gExtensionID);
+        PDPageNotifyContentsDidChange(page);
+        ok = true;
+    HANDLER
+        err = ERRORCODE;
+    END_HANDLER
+    if (!ok) {
+        WmDiagLog("%s: page %d PDPageSetPDEContent failed (err=%d), page left unchanged",
+                  where, (int)pageIndex + 1, (int)err);
+    }
+    return ok;
+}
+
+static void SafeReleasePDEContent(PDPage page) {
+    DURING
+        PDPageReleasePDEContent(page, gExtensionID);
+    HANDLER
+    END_HANDLER
+}
+
+// 判断 BDC 的属性字典文本（<<...>>）里是否写有 /Subtype /Watermark。
+static bool InlineDictHasWatermarkSubtype(const std::string &dictText) {
+    size_t pos = 0;
+    while ((pos = dictText.find("/Subtype", pos)) != std::string::npos) {
+        size_t i = pos + 8;
+        if (i < dictText.size() && !IsPdfDelimOrSpace(dictText[i])) { pos = i; continue; } // 如 /SubtypeX
+        while (i < dictText.size() && std::isspace((unsigned char)dictText[i])) ++i;
+        if (dictText.compare(i, 10, "/Watermark") == 0 &&
+            (i + 10 >= dictText.size() || IsPdfDelimOrSpace(dictText[i + 10]))) {
+            return true;
+        }
+        pos = i;
+    }
+    return false;
+}
+
+// 跳过一个以 '(' 开头的字面字符串，返回其后的位置。
+static size_t SkipLiteralString(const std::string &s, size_t i) {
+    int depth = 1;
+    ++i;
+    while (i < s.size() && depth > 0) {
+        if (s[i] == '\\' && i + 1 < s.size()) { i += 2; continue; }
+        if (s[i] == '(') ++depth;
+        else if (s[i] == ')') --depth;
+        ++i;
+    }
+    return i;
+}
+
+// 跳过一个以 "<<" 开头的字典（可嵌套，内含字符串），返回其后的位置；格式错误返回 npos。
+static size_t SkipDictionary(const std::string &s, size_t i) {
+    int depth = 0;
+    size_t n = s.size();
+    while (i < n) {
+        char c = s[i];
+        if (c == '(') { i = SkipLiteralString(s, i); continue; }
+        if (c == '<' && i + 1 < n && s[i + 1] == '<') { depth++; i += 2; continue; }
+        if (c == '>' && i + 1 < n && s[i + 1] == '>') {
+            depth--; i += 2;
+            if (depth == 0) return i;
+            continue;
+        }
+        if (c == '<') { // 十六进制字符串
+            size_t gt = s.find('>', i + 1);
+            if (gt == std::string::npos) return std::string::npos;
+            i = gt + 1;
+            continue;
+        }
+        ++i;
+    }
+    return std::string::npos;
+}
+
+// 在一条页面内容流里找出“画水印块”的 `/名称 Do` 调用，并把这两个记号替换成等长空格。
+// 只认两种证据（都与现有规则一致，不为某份样本定做）：
+//  (a) 被调用的 Form 只画水印文字——与“多段内容页整段删除”同一套 IsPureKeywordTextStream 检查
+//      （混有正文即保留、字号 >= 15.5pt、网址须为纯网址、受保护的隐形文字不动）；
+//  (b) 调用位于 PDF 标准水印标记 /Artifact <</Subtype /Watermark>> BDC ... EMC 之内且目标是 Form
+//      ——与正常页面上“整块删除标准水印标记块”的规则一致；标记必须在本流内正常闭合，否则不认。
+// 不删除也不移动任何 q/Q/BDC/EMC，内容结构保持原样。流格式异常时放弃（返回 0，宁漏删）。
+static int RemoveWatermarkDoCallsInStream(std::string &stm, CosObj resObj,
+                                          const std::vector<std::string> &keywords,
+                                          const CleanOptions &opts,
+                                          int &outKeywordForms, int &outStdMarked) {
+    outKeywordForms = 0;
+    outStdMarked = 0;
+    if (stm.empty() || CosObjGetType(resObj) != CosDict) return 0;
+    CosObj xobjDict = CosDictGet(resObj, ASAtomFromString("XObject"));
+    if (CosObjGetType(xobjDict) != CosDict) return 0;
+    CosObj propsDict = CosDictGet(resObj, ASAtomFromString("Properties"));
+
+    struct Operand { char kind; size_t start; size_t end; }; // kind: 'n' 名称 'd' 字典 'o' 其他
+    struct Marked { bool isWm; std::vector<std::pair<size_t, size_t>> pending; };
+
+    std::vector<Operand> operands;
+    std::vector<Marked> mcStack;
+    std::vector<std::pair<size_t, size_t>> committed;
+    std::map<std::string, int> formVerdict; // 0 非水印 1 纯水印文字 Form；-1 不是 Form
+    int committedKeyword = 0;
+    int committedStd = 0;
+
+    auto classifyForm = [&](const std::string &name) -> int {
+        auto it = formVerdict.find(name);
+        if (it != formVerdict.end()) return it->second;
+        int verdict = -1;
+        CosObj x = CosDictGet(xobjDict, ASAtomFromString(name.c_str()));
+        if (CosObjGetType(x) == CosStream) {
+            CosObj xDict = CosStreamDict(x);
+            CosObj st = CosDictGet(xDict, ASAtomFromString("Subtype"));
+            if (CosObjGetType(st) == CosName && CosNameValue(st) == ASAtomFromString("Form")) {
+                verdict = 0;
+                if (!keywords.empty()) {
+                    CosObj formRes = CosDictGet(xDict, ASAtomFromString("Resources"));
+                    if (CosObjGetType(formRes) != CosDict) formRes = resObj;
+                    std::string xdata = ReadCosStreamText(x);
+                    std::string kw;
+                    if (IsPureKeywordTextStream(xdata, formRes, keywords, true,
+                                                opts.removeTransparentText, false, 4096, kw)) {
+                        verdict = 1;
+                    }
+                }
+            }
+        }
+        formVerdict[name] = verdict;
+        return verdict;
+    };
+
+    auto isWatermarkBDC = [&](const std::vector<Operand> &ops) -> bool {
+        if (ops.size() < 2) return false;
+        const Operand &tagOp = ops[ops.size() - 2];
+        const Operand &propOp = ops[ops.size() - 1];
+        if (tagOp.kind != 'n') return false;
+        std::string tag = stm.substr(tagOp.start + 1, tagOp.end - tagOp.start - 1);
+        if (tag != "Artifact" && tag != "Watermark") return false;
+        if (propOp.kind == 'd') {
+            return InlineDictHasWatermarkSubtype(stm.substr(propOp.start, propOp.end - propOp.start));
+        }
+        if (propOp.kind == 'n' && CosObjGetType(propsDict) == CosDict) {
+            std::string pname = stm.substr(propOp.start + 1, propOp.end - propOp.start - 1);
+            CosObj pd = CosDictGet(propsDict, ASAtomFromString(pname.c_str()));
+            if (CosObjGetType(pd) == CosDict) {
+                CosObj st = CosDictGet(pd, ASAtomFromString("Subtype"));
+                return CosObjGetType(st) == CosName && CosNameValue(st) == ASAtomFromString("Watermark");
+            }
+        }
+        return false;
+    };
+
+    size_t n = stm.size();
+    size_t i = 0;
+    while (i < n) {
+        char c = stm[i];
+        if (c == '%') {
+            while (i < n && stm[i] != '\r' && stm[i] != '\n') ++i;
+            continue;
+        }
+        if (std::isspace((unsigned char)c)) { ++i; continue; }
+        if (c == '(') {
+            size_t s = i;
+            i = SkipLiteralString(stm, i);
+            operands.push_back({'o', s, i});
+            continue;
+        }
+        if (c == '<') {
+            size_t s = i;
+            if (i + 1 < n && stm[i + 1] == '<') {
+                i = SkipDictionary(stm, i);
+                if (i == std::string::npos) return 0;
+                operands.push_back({'d', s, i});
+            } else {
+                size_t gt = stm.find('>', i + 1);
+                if (gt == std::string::npos) return 0;
+                i = gt + 1;
+                operands.push_back({'o', s, i});
+            }
+            continue;
+        }
+        if (c == '[' || c == ']' || c == '{' || c == '}' || c == '>' || c == ')') {
+            ++i;
+            continue;
+        }
+        if (c == '/') {
+            size_t s = i;
+            ++i;
+            while (i < n && !IsPdfDelimOrSpace(stm[i])) ++i;
+            operands.push_back({'n', s, i});
+            continue;
+        }
+
+        size_t s = i;
+        while (i < n && !IsPdfDelimOrSpace(stm[i])) ++i;
+        std::string tok = stm.substr(s, i - s);
+        double numVal = 0.0;
+        if (ParsePdfNumber(tok, numVal) || tok == "true" || tok == "false" || tok == "null") {
+            operands.push_back({'o', s, i});
+            continue;
+        }
+
+        // 以下为操作符
+        if (tok == "BI") {
+            // 内嵌图片：跳过到 ID 之后的二进制数据，直到独立的 EI
+            size_t idPos = std::string::npos;
+            size_t j = i;
+            while (j + 1 < n) {
+                if (stm[j] == 'I' && stm[j + 1] == 'D' &&
+                    IsPdfDelimOrSpace(stm[j - 1]) && (j + 2 >= n || IsPdfDelimOrSpace(stm[j + 2]))) {
+                    idPos = j;
+                    break;
+                }
+                ++j;
+            }
+            if (idPos == std::string::npos) return 0;
+            size_t k = idPos + 3;
+            size_t eiPos = std::string::npos;
+            while (k + 1 < n) {
+                if (stm[k] == 'E' && stm[k + 1] == 'I' && std::isspace((unsigned char)stm[k - 1]) &&
+                    (k + 2 >= n || IsPdfDelimOrSpace(stm[k + 2]))) {
+                    eiPos = k;
+                    break;
+                }
+                ++k;
+            }
+            if (eiPos == std::string::npos) return 0;
+            i = eiPos + 2;
+        } else if (tok == "BDC") {
+            mcStack.push_back({isWatermarkBDC(operands), {}});
+        } else if (tok == "BMC") {
+            mcStack.push_back({false, {}});
+        } else if (tok == "EMC") {
+            if (mcStack.empty()) return 0; // 标记不配对，放弃本流
+            Marked top = mcStack.back();
+            mcStack.pop_back();
+            if (top.isWm) {
+                for (const auto &r : top.pending) committed.push_back(r);
+                committedStd += (int)top.pending.size();
+            }
+        } else if (tok == "Do") {
+            if (!operands.empty() && operands.back().kind == 'n') {
+                const Operand &nameOp = operands.back();
+                std::string name = stm.substr(nameOp.start + 1, nameOp.end - nameOp.start - 1);
+                int verdict = classifyForm(name);
+                Marked *wmLevel = nullptr;
+                for (auto it = mcStack.rbegin(); it != mcStack.rend(); ++it) {
+                    if (it->isWm) { wmLevel = &(*it); break; }
+                }
+                if (verdict == 1) {
+                    committed.push_back({nameOp.start, i});
+                    committedKeyword++;
+                } else if (verdict == 0 && wmLevel) {
+                    wmLevel->pending.push_back({nameOp.start, i});
+                }
+            }
+        }
+        operands.clear();
+    }
+
+    // 未闭合的标准水印标记里的候选全部放弃（mcStack 中剩余的 pending 不提交）。
+    for (const auto &r : committed) {
+        for (size_t p = r.first; p < r.second && p < stm.size(); ++p) stm[p] = ' ';
+    }
+    outKeywordForms = committedKeyword;
+    outStdMarked = committedStd;
+    return (int)committed.size();
+}
+
+// 用新数据替换页面的一条内容流（Flate 压缩）。stmIndex < 0 表示 /Contents 直接就是这条流。
+static bool ReplacePageContentStream(PDPage page, CosObj contentsObj, ASInt32 stmIndex, const std::string &data) {
+    CosObj pageCos = PDPageGetCosObj(page);
+    CosDoc cosDoc = CosObjGetDoc(pageCos);
+    const char *buf = data.data();
+    ASArraySize len = (ASArraySize)data.size();
+    volatile bool ok = false;
+    ASStm volatile mem = NULL;
+    DURING
+        mem = ASMemStmRdOpen(buf, len);
+        CosObj attrs = CosNewDict(cosDoc, false, 1);
+        CosDictPut(attrs, ASAtomFromString("Filter"), CosNewName(cosDoc, false, ASAtomFromString("FlateDecode")));
+        CosObj newStm = CosNewStream(cosDoc, true, mem, 0, true, attrs, CosNewNull(), (CosByteMax)len);
+        ASStmClose(mem);
+        mem = NULL;
+        if (stmIndex < 0) {
+            CosDictPut(pageCos, ASAtomFromString("Contents"), newStm);
+        } else {
+            CosArrayPut(contentsObj, stmIndex, newStm);
+        }
+        ok = true;
+    HANDLER
+        if (mem) ASStmClose(mem);
+    END_HANDLER
+    return ok;
+}
+
+// 备用清理入口（仅一键清除使用）：Acrobat 无法逐项解析本页时，直接在内容流里删除水印块调用。
+// 返回 true 表示确实删除了东西。
+static bool CleanCosWatermarkDoCalls(PDPage page, ASInt32 pageIndex, const CleanOptions &opts, CleanResult &outRes) {
+    if (!page || opts.targetFingerprint.active) return false;
+
+    CosObj pageCos = PDPageGetCosObj(page);
+    if (CosObjGetType(pageCos) != CosDict) return false;
+    CosObj resObj = CosDictGet(pageCos, ASAtomFromString("Resources"));
+    if (CosObjGetType(resObj) != CosDict) return false;
+    CosObj contentsObj = CosDictGet(pageCos, ASAtomFromString("Contents"));
+
+    std::vector<std::string> keywords;
+    if (opts.removeKeywordText) {
+        keywords.insert(keywords.end(), opts.watermarkKeywords.begin(), opts.watermarkKeywords.end());
+        keywords.insert(keywords.end(), opts.customKeywords.begin(), opts.customKeywords.end());
+    }
+
+    std::vector<std::pair<ASInt32, CosObj>> streams; // (下标, 流)；下标 -1 表示 /Contents 本身
+    if (CosObjGetType(contentsObj) == CosStream) {
+        streams.push_back({-1, contentsObj});
+    } else if (CosObjGetType(contentsObj) == CosArray) {
+        ASInt32 cnt = CosArrayLength(contentsObj);
+        for (ASInt32 k = 0; k < cnt; ++k) {
+            CosObj s = CosArrayGet(contentsObj, k);
+            if (CosObjGetType(s) == CosStream) streams.push_back({k, s});
+        }
+    } else {
+        return false;
+    }
+
+    bool anyRemoved = false;
+    for (const auto &entry : streams) {
+        bool complete = false;
+        std::string data = ReadCosStreamTextEx(entry.second, 4 * 1024 * 1024, &complete);
+        if (!complete || data.empty()) {
+            WmDiagLog("fallback: page %d stream %d not fully readable, left unchanged", (int)pageIndex + 1, (int)entry.first);
+            continue;
+        }
+        int kwForms = 0, stdMarked = 0;
+        int removed = RemoveWatermarkDoCallsInStream(data, resObj, keywords, opts, kwForms, stdMarked);
+        if (removed <= 0) continue;
+        if (!ReplacePageContentStream(page, contentsObj, entry.first, data)) {
+            WmDiagLog("fallback: page %d stream %d rewrite failed, left unchanged", (int)pageIndex + 1, (int)entry.first);
+            continue;
+        }
+        anyRemoved = true;
+        outRes.removedKeywordText += kwForms;
+        outRes.removedStdWatermarks += stdMarked;
+        outRes.totalRemoved += removed;
+        WmDiagLog("fallback: page %d stream %d removed %d watermark Do call(s) (keyword forms=%d, std marked=%d)",
+                  (int)pageIndex + 1, (int)entry.first, removed, kwForms, stdMarked);
+    }
+
+    if (anyRemoved) {
+        DURING
+            PDPageNotifyContentsDidChange(page);
+        HANDLER
+        END_HANDLER
+    }
+    return anyRemoved;
+}
+
+bool WatermarkService::tryCleanPagePDE(PDPage page, const CleanOptions &opts, const ASFixedRect &cropBox,
+                                       const std::set<std::string> &wmPatNames, CleanResult &outRes) {
+    PDEContent volatile content = NULL;
+    volatile bool ok = false;
+    volatile bool written = false;
+    volatile ASInt32 err = 0;
+    DURING
+        content = PDPageAcquirePDEContent(page, gExtensionID);
+        if (content) {
+            outRes = cleanPageContent(page, content, opts, cropBox);
+            if (outRes.totalRemoved > 0) {
+                PDPageSetPDEContent(page, gExtensionID);
+                written = true;
+                if (!wmPatNames.empty() && outRes.removedPatternPaths > 0) {
+                    CleanupUnusedWatermarkPatterns(page, wmPatNames);
+                }
+                PDPageNotifyContentsDidChange(page);
+            }
+        }
+        ok = true;
+    HANDLER
+        err = ERRORCODE;
+    END_HANDLER
+    if (content) SafeReleasePDEContent(page);
+    if (!ok) {
+        WmDiagLog("cleanDocument: page PDE processing raised err=%d (written=%d)", (int)err, written ? 1 : 0);
+        if (written) return true; // 内容已写回，只是后续收尾出错，按已处理计
+        outRes = CleanResult();
+        return false;
+    }
+    return true;
+}
+
 CleanResult WatermarkService::cleanActiveDocument(const CleanOptions &opts) {
     AVDoc avDoc = AVAppGetActiveDoc();
     if (!avDoc) return CleanResult();
@@ -1406,18 +1842,20 @@ CleanResult WatermarkService::cleanDocument(PDDoc pddoc, const CleanOptions &opt
             wmPatNames = CollectPageWatermarkPatterns(page, opts);
         }
 
-        PDEContent content = PDPageAcquirePDEContent(page, gExtensionID);
-        if (content) {
-            CleanResult res = cleanPageContent(page, content, opts, cropBox);
-            if (res.totalRemoved > 0) {
-                PDPageSetPDEContent(page, gExtensionID);
-                if (!wmPatNames.empty() && res.removedPatternPaths > 0) {
-                    CleanupUnusedWatermarkPatterns(page, wmPatNames);
-                }
-                PDPageNotifyContentsDidChange(page);
-                totalRes.add(res);
+        // v1.10.5: 每页单独隔离异常。Acrobat 无法解析本页（错误 16 等）时不再中断整个清理，
+        // 改用备用方式直接删除水印块调用；备用方式也找不到时本页原样保留，并计入“未处理页”。
+        CleanResult pdeRes;
+        if (tryCleanPagePDE(page, opts, cropBox, wmPatNames, pdeRes)) {
+            if (pdeRes.totalRemoved > 0) totalRes.add(pdeRes);
+        } else {
+            CleanResult fbRes;
+            if (CleanCosWatermarkDoCalls(page, p, opts, fbRes)) {
+                fbRes.fallbackPages = 1;
+                totalRes.add(fbRes);
+            } else {
+                totalRes.skippedPages++;
+                WmDiagLog("cleanDocument: page %d skipped (cannot parse, no removable watermark call found)", (int)p + 1);
             }
-            PDPageReleasePDEContent(page, gExtensionID);
         }
 
         PDPageRelease(page);
@@ -1534,7 +1972,7 @@ CleanResult WatermarkService::cleanPageContent(PDPage page, PDEContent content, 
             if (type == kPDEContainer && WatermarkService::isWatermarkMarkedContainer(elem)) {
                 PDEContentRemoveElem(content, i);
                 res.totalRemoved++;
-                res.removedTargetFingers++;
+                res.removedStdWatermarks++; // v1.10.5: 不再记为“手动点选同款”
                 continue;
             }
             CleanResult formRes = cleanContainer((PDEElement)elem, opts, cropBox);
@@ -2043,7 +2481,9 @@ PageInspectResult WatermarkService::inspectPage(PDDoc pddoc, ASInt32 pageIndex, 
         (void)wmPats;
     }
 
-    PDEContent content = PDPageAcquirePDEContent(page, gExtensionID);
+    bool parseFailed = false;
+    PDEContent content = SafeAcquirePDEContent(page, pageIndex, "inspectPage", parseFailed);
+    res.parseFailed = parseFailed;
     if (content) {
         res.totalElements = PDEContentGetNumElems(content);
         for (ASInt32 i = 0; i < res.totalElements; ++i) {
@@ -2143,8 +2583,9 @@ void WatermarkService::scanContainer(ASInt32 pageIndex, PDEElement container, co
     }
 }
 
-std::vector<WatermarkCandidate> WatermarkService::scanDocument(PDDoc pddoc, const CleanOptions &opts) {
+std::vector<WatermarkCandidate> WatermarkService::scanDocument(PDDoc pddoc, const CleanOptions &opts, int *outSkippedPages) {
     std::vector<WatermarkCandidate> candidates;
+    if (outSkippedPages) *outSkippedPages = 0;
     if (!pddoc) return candidates;
 
     ASInt32 numPages = PDDocGetNumPages(pddoc);
@@ -2155,7 +2596,9 @@ std::vector<WatermarkCandidate> WatermarkService::scanDocument(PDDoc pddoc, cons
         ASFixedRect cropBox;
         PDPageGetCropBox(page, &cropBox);
 
-        PDEContent content = PDPageAcquirePDEContent(page, gExtensionID);
+        bool parseFailed = false;
+        PDEContent content = SafeAcquirePDEContent(page, p, "scanDocument", parseFailed);
+        if (parseFailed && outSkippedPages) (*outSkippedPages)++;
         if (content) {
             ASInt32 numElems = PDEContentGetNumElems(content);
             for (ASInt32 i = 0; i < numElems; ++i) {
@@ -2334,21 +2777,25 @@ CleanResult WatermarkService::executePlan(PDDoc pddoc, const std::vector<Waterma
             wmPatNames = CollectPageWatermarkPatterns(page, opts);
         }
 
-        PDEContent content = PDPageAcquirePDEContent(page, gExtensionID);
+        // v1.10.5: 本页解析失败时跳过本页、继续后面的页；本页的删除只有写回成功才计数。
+        bool parseFailed = false;
+        PDEContent content = SafeAcquirePDEContent(page, p, "executePlan", parseFailed);
+        if (parseFailed) res.skippedPages++;
         if (content) {
             ASInt32 numElems = PDEContentGetNumElems(content);
             bool changed = false;
-            
+            CleanResult pageRes;
+
             for (ASInt32 i = numElems - 1; i >= 0; --i) {
                 PDEElement elem = PDEContentGetElem(content, i);
                 if (!elem) continue;
-                
+
                 ASInt32 elemType = PDEObjectGetType((PDEObject)elem);
-                
+
                 if (elemType == kPDEContainer || elemType == kPDEForm || elemType == kPDEGroup) {
                     CleanResult childRes = executeContainerPlan(p, elem, plan, opts, cropBox);
                     if (childRes.totalRemoved > 0) {
-                        res.add(childRes);
+                        pageRes.add(childRes);
                         changed = true;
                     }
                 }
@@ -2379,20 +2826,20 @@ CleanResult WatermarkService::executePlan(PDDoc pddoc, const std::vector<Waterma
                                     if (PDETextGetNumRuns((PDEText)elem) == 0) {
                                         PDEContentRemoveElem(content, i);
                                     }
-                                    res.totalRemoved += (int)runs.size(); // v1.10.4: 按实删段数计数
+                                    pageRes.totalRemoved += (int)runs.size(); // v1.10.4: 按实删段数计数
                                     changed = true;
                                 }
                             } else if (elemType == kPDEPath || elemType == kPDEImage) {
                                 PDEContentRemoveElem(content, i);
-                                res.totalRemoved++;
+                                pageRes.totalRemoved++;
                                 changed = true;
                             } else if (elemType == kPDEContainer &&
                                        opts.targetFingerprint.active &&
                                        opts.targetFingerprint.isWatermarkMarked &&
                                        WatermarkService::isWatermarkMarkedContainer(elem)) {
                                 PDEContentRemoveElem(content, i);
-                                res.totalRemoved++;
-                                res.removedTargetFingers++;
+                                pageRes.totalRemoved++;
+                                pageRes.removedTargetFingers++;
                                 changed = true;
                             } else {
                                 WmDiagLog("executePlan: refused to delete non-leaf elemType=%d on page=%d", elemType, p);
@@ -2403,13 +2850,16 @@ CleanResult WatermarkService::executePlan(PDDoc pddoc, const std::vector<Waterma
                 }
             }
             if (changed) {
-                PDPageSetPDEContent(page, gExtensionID);
-                if (!wmPatNames.empty()) {
-                    CleanupUnusedWatermarkPatterns(page, wmPatNames);
+                if (SafeSetPDEContent(page, p, "executePlan")) {
+                    if (!wmPatNames.empty()) {
+                        CleanupUnusedWatermarkPatterns(page, wmPatNames);
+                    }
+                    res.add(pageRes);
+                } else {
+                    res.skippedPages++;
                 }
-                PDPageNotifyContentsDidChange(page);
             }
-            PDPageReleasePDEContent(page, gExtensionID);
+            SafeReleasePDEContent(page);
         }
         PDPageRelease(page);
     }
@@ -2479,7 +2929,9 @@ WhiteoutResult WatermarkService::applyWhiteoutPatch(PDDoc pddoc, const ASFixedRe
         if (patchRect.left > patchRect.right) std::swap(patchRect.left, patchRect.right);
         if (patchRect.bottom > patchRect.top) std::swap(patchRect.bottom, patchRect.top);
 
-        PDEContent content = PDPageAcquirePDEContent(page, gExtensionID);
+        bool parseFailed = false;
+        PDEContent content = SafeAcquirePDEContent(page, i, "applyWhiteoutPatch", parseFailed);
+        if (parseFailed) res.skippedPages++;
         if (content) {
             PDEPath path = PDEPathCreate();
             if (path) {
@@ -2508,13 +2960,15 @@ WhiteoutResult WatermarkService::applyWhiteoutPatch(PDDoc pddoc, const ASFixedRe
                 // Add to content stream at the end so it overlays the fused raster watermark
                 PDEContentAddElem(content, kPDEAfterLast, (PDEElement)path);
 
-                PDPageSetPDEContent(page, gExtensionID);
-                PDPageNotifyContentsDidChange(page);
+                if (SafeSetPDEContent(page, i, "applyWhiteoutPatch")) {
+                    res.pagesPatched++;
+                } else {
+                    res.skippedPages++;
+                }
 
                 PDERelease((PDEObject)path);
-                res.pagesPatched++;
             }
-            PDPageReleasePDEContent(page, gExtensionID);
+            SafeReleasePDEContent(page);
         }
         PDPageRelease(page);
     }

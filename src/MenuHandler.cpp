@@ -328,9 +328,18 @@ void MenuHandler::onCleanActiveDoc() {
         if (res.removedPatternPaths > 0) msg += L"  - " + std::to_wstring(res.removedPatternPaths) + L" 处图案/路径\n";
         if (res.removedBottomStrips > 0) msg += L"  - " + std::to_wstring(res.removedBottomStrips) + L" 处底部通栏/贴底小图\n";
         if (res.removedImages > 0) msg += L"  - " + std::to_wstring(res.removedImages) + L" 处水印图片\n";
+        if (res.removedStdWatermarks > 0) msg += L"  - " + std::to_wstring(res.removedStdWatermarks) + L" 处标准水印标记块\n";
         if (res.removedTargetFingers > 0) msg += L"  - " + std::to_wstring(res.removedTargetFingers) + L" 处手动点选同款水印\n";
     }
-    
+    if (res.fallbackPages > 0 || res.skippedPages > 0) {
+        msg += L"\n注意：本文档有 " + std::to_wstring(res.fallbackPages + res.skippedPages) +
+               L" 页内容写法不规范，Acrobat 无法逐项解析：\n";
+        if (res.fallbackPages > 0)
+            msg += L"  - " + std::to_wstring(res.fallbackPages) + L" 页已用备用方式清理（只删除独立的水印块，其余内容原样保留）\n";
+        if (res.skippedPages > 0)
+            msg += L"  - " + std::to_wstring(res.skippedPages) + L" 页未找到可安全删除的水印，原样保留\n";
+    }
+
     msg += L"\n页面已即时刷新，您可以直接保存文档。";
     if (!res.backupPath.empty()) {
         msg += L"\n\n⚠️ 操作前已自动备份原文档至：\n    " + res.backupPath + L"\n    如误删可用该文件恢复。";
@@ -381,6 +390,10 @@ void MenuHandler::onInspectCurrentPage() {
     msg += L"    其中图案填充： " + std::to_wstring(r.patternFillCount) + L"\n";
     msg += L"  图片元素：       " + std::to_wstring(r.imageElements) + L"\n";
     msg += L"  链接注解：       " + std::to_wstring(r.linkAnnotations) + L"\n";
+    if (r.parseFailed) {
+        msg += L"\n⚠️ 本页内容写法不规范，Acrobat 无法逐项解析，上面的元素统计为 0 并不代表没有水印。\n"
+               L"   一键清除会对这类页面采用备用方式清理。\n";
+    }
 
     if (!r.detectedKeywords.empty()) {
         msg += L"\n命中关键词：";
@@ -552,7 +565,10 @@ void MenuHandler::onCleanBatch() {
     if (total.removedPatternPaths > 0) msg += L"  - 图案/路径：" + std::to_wstring(total.removedPatternPaths) + L"\n";
     if (total.removedBottomStrips > 0) msg += L"  - 底部通栏：" + std::to_wstring(total.removedBottomStrips) + L"\n";
     if (total.removedImages > 0) msg += L"  - 水印图片：" + std::to_wstring(total.removedImages) + L"\n";
+    if (total.removedStdWatermarks > 0) msg += L"  - 标准水印标记块：" + std::to_wstring(total.removedStdWatermarks) + L"\n";
     if (total.removedTargetFingers > 0) msg += L"  - 手动点选同款：" + std::to_wstring(total.removedTargetFingers) + L"\n";
+    if (total.fallbackPages > 0) msg += L"  - 格式不规范页（已用备用方式清理）：" + std::to_wstring(total.fallbackPages) + L" 页\n";
+    if (total.skippedPages > 0) msg += L"  - 格式不规范页（未能处理，原样保留）：" + std::to_wstring(total.skippedPages) + L" 页\n";
 
     if (!errors.empty()) {
         msg += L"\n以下文件未能处理：\n";
@@ -723,7 +739,7 @@ void MenuHandler::onShowSettings() {
     ShowSettingsDialog();
 }
 void MenuHandler::onAbout() {
-    MessageBoxW(NULL, L"WipePDF Pro\nv1.10.4", L"WipePDF", MB_OK);
+    MessageBoxW(NULL, L"WipePDF Pro\nv1.10.5", L"WipePDF", MB_OK);
 }
 
 } // namespace wipepdf

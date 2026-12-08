@@ -416,6 +416,10 @@ bool SelectionTool::HandleBoxDrag(AVPageView pageView, const AVDevRect &dragRect
     } else if (result.success) {
         std::wstring fin = L"区域涂白遮盖完成！\n\n";
         fin += L"已在 " + std::to_wstring(result.pagesPatched) + L" 个页面成功覆盖无损纯白遮罩。\n";
+        if (result.skippedPages > 0) {
+            fin += L"有 " + std::to_wstring(result.skippedPages) +
+                   L" 页内容写法不规范、Acrobat 无法处理，未加遮盖（原样保留）。\n";
+        }
         fin += L"水印已消除，页面底图画质 100% 保持无损无衰减。\n\n";
         if (!result.backupPath.empty()) {
             fin += L"⚠️ 安全备份提示：\n  - 操作前已自动备份原文档至：\n    " + result.backupPath + L"\n    如误遮可用该文件恢复。\n\n";
@@ -438,7 +442,28 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
     DiagLog("HandleClick: device(%d,%d) page=(%.2f,%.2f)", x, y,
             ASFixedToFloat(pagePt.h), ASFixedToFloat(pagePt.v));
     
-    PDEContent content = PDPageAcquirePDEContent(page, gExtensionID);
+    // v1.10.5: 本页内容格式不规范时 Acrobat 会报错 16，这里拦下异常并给出提示，不再弹出 Acrobat 的读取错误。
+    PDEContent volatile acquired = NULL;
+    volatile bool parseFailed = false;
+    DURING
+        acquired = PDPageAcquirePDEContent(page, gExtensionID);
+    HANDLER
+        parseFailed = true;
+        acquired = NULL;
+    END_HANDLER
+    PDEContent content = acquired;
+    if (parseFailed) {
+        DiagLog("HandleClick: page content cannot be parsed by Acrobat");
+        MessageBoxW(NULL,
+            L"这一页的内容写法不规范，Acrobat 无法逐项解析，因此不能在这一页上点选水印。\n"
+            L"本次没有做任何修改。\n\n"
+            L"建议：\n"
+            L"  - 到其他页面上点选同款水印；或\n"
+            L"  - 使用“一键清除当前文档水印”（会对这类页面采用备用方式清理）；或\n"
+            L"  - 按住鼠标左键拖动拉框，使用“框选涂白遮盖”。",
+            L"WipePDF 提示", MB_OK | MB_ICONINFORMATION);
+        return false;
+    }
     if (!content) {
         DiagLog("HandleClick: PDPageAcquirePDEContent failed");
         return false;
@@ -643,7 +668,8 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
         opts.removeBottomStrip = false;
 
         // Scan document for all matching candidate elements
-        std::vector<wipepdf::WatermarkCandidate> candidates = WatermarkService::scanDocument(pdDoc, opts);
+        int scanSkippedPages = 0;
+        std::vector<wipepdf::WatermarkCandidate> candidates = WatermarkService::scanDocument(pdDoc, opts, &scanSkippedPages);
 
         // Ensure the clicked element itself is in the candidates list
         bool hitIncluded = false;
@@ -740,7 +766,12 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
             }
         }
 
-        msg += L"\n全篇文档共匹配到 " + std::to_wstring(candidates.size()) + L" 处同款水印元素。\n\n";
+        msg += L"\n全篇文档共匹配到 " + std::to_wstring(candidates.size()) + L" 处同款水印元素。\n";
+        if (scanSkippedPages > 0) {
+            msg += L"（另有 " + std::to_wstring(scanSkippedPages) +
+                   L" 页内容写法不规范，Acrobat 无法逐项解析，这些页不在本次处理范围内。）\n";
+        }
+        msg += L"\n";
         msg += L"请直接核对页面上红框圈出的标记：\n";
         msg += L"【是】—— 确认清除所有红框标出的同款水印（自动创建备份）\n";
         msg += L"【否】—— 误选/取消，清除红框标记退出";
@@ -780,7 +811,12 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
             // Clear highlights and force refresh
             ClearHighlight(pageView);
 
-            std::wstring finishMsg = L"水印清理完成！\n\n共成功清除 " + std::to_wstring(cleanRes.totalRemoved) + L" 处同款水印元素。\n页面已即时刷新。\n\n⚠️ 重要提示：\n";
+            std::wstring finishMsg = L"水印清理完成！\n\n共成功清除 " + std::to_wstring(cleanRes.totalRemoved) + L" 处同款水印元素。\n页面已即时刷新。\n";
+            if (cleanRes.skippedPages > 0) {
+                finishMsg += L"有 " + std::to_wstring(cleanRes.skippedPages) +
+                             L" 页内容写法不规范、Acrobat 无法处理，已跳过（原样保留）。\n";
+            }
+            finishMsg += L"\n⚠️ 重要提示：\n";
             if (!backupPath.empty()) {
                 finishMsg += L"  - 操作前已自动备份原文档到：\n    " + backupPath + L"\n    如误删可用该文件恢复。\n";
             }

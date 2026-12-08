@@ -1,5 +1,6 @@
 #pragma once
 #include "PluginInit.h"
+#include <set>
 #include <string>
 #include <vector>
 
@@ -107,6 +108,7 @@ struct PageInspectResult {
     int imageElements = 0;
     int linkAnnotations = 0;
     std::vector<std::string> detectedKeywords;
+    bool parseFailed = false; // v1.10.5: Acrobat 无法逐项解析本页内容
 };
 
 struct CleanResult {
@@ -119,6 +121,11 @@ struct CleanResult {
     int removedBottomStrips = 0;
     int removedImages = 0;
     int removedTargetFingers = 0;
+    int removedStdWatermarks = 0; // v1.10.5: PDF 标准水印标记块（/Artifact /Subtype /Watermark），一键清除时计入
+    // v1.10.5: 内容格式不规范、Acrobat 无法逐项解析的页面数。
+    // fallbackPages：改用“直接删除水印调用”的备用方式处理的页；skippedPages：完全未能处理、原样保留的页。
+    int fallbackPages = 0;
+    int skippedPages = 0;
 
     // Path of the pre-modification backup copy in %TEMP% (empty when the
     // backup could not be created). Informational; add() does not merge it.
@@ -136,11 +143,15 @@ struct CleanResult {
         removedBottomStrips += other.removedBottomStrips;
         removedImages += other.removedImages;
         removedTargetFingers += other.removedTargetFingers;
+        removedStdWatermarks += other.removedStdWatermarks;
+        fallbackPages += other.fallbackPages;
+        skippedPages += other.skippedPages;
     }
 };
 
 struct WhiteoutResult {
     int pagesPatched = 0;
+    int skippedPages = 0; // v1.10.5: 内容格式不规范、无法追加遮盖的页
     std::wstring backupPath;
     bool success = false;
     bool backupFailed = false;
@@ -155,7 +166,8 @@ public:
 
     static CleanResult cleanActiveDocument(const CleanOptions &opts = CleanOptions());
     static CleanResult cleanDocument(PDDoc pddoc, const CleanOptions &opts = CleanOptions());
-    static std::vector<WatermarkCandidate> scanDocument(PDDoc pddoc, const CleanOptions &opts = CleanOptions());
+    // outSkippedPages（可选）：返回因内容格式不规范而无法扫描的页数。
+    static std::vector<WatermarkCandidate> scanDocument(PDDoc pddoc, const CleanOptions &opts = CleanOptions(), int *outSkippedPages = nullptr);
     static CleanResult executePlan(PDDoc pddoc, const std::vector<WatermarkCandidate>& plan, const CleanOptions &opts = CleanOptions());
     // Option A: Lossless vector whiteout patch applied over fused watermarks
     static WhiteoutResult applyWhiteoutPatch(PDDoc pddoc, const ASFixedRect& targetPageRect, ASInt32 refPageIndex, bool applyAllPages);
@@ -165,6 +177,9 @@ public:
     static bool isWatermarkMarkedContainer(PDEElement elem);
 
 private:
+    // v1.10.5: 单页 PDE 清理（带异常隔离）。返回 false 表示 Acrobat 无法解析/写回本页内容。
+    static bool tryCleanPagePDE(PDPage page, const CleanOptions &opts, const ASFixedRect &cropBox,
+                                const std::set<std::string> &wmPatNames, CleanResult &outRes);
     static CleanResult cleanPageContent(PDPage page, PDEContent content, const CleanOptions &opts, const ASFixedRect &cropBox);
     static CleanResult cleanContainer(PDEElement container, const CleanOptions &opts, const ASFixedRect &cropBox);
     static void scanContainer(ASInt32 pageIndex, PDEElement container, const CleanOptions &opts, const ASFixedRect &cropBox, std::vector<WatermarkCandidate>& outCandidates);
