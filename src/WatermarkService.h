@@ -65,7 +65,10 @@ struct CleanOptions {
     bool removeWatermarkPatterns = true; // Tiling Patterns containing decoded watermark keyword text (safe, ON)
     bool removeBottomStrip = false;    // bottom-edge strips - OFF (risky)
     bool removePatternFills = false;   // ALL pattern fills blindly - OFF (risky)
-    
+    // v1.10.6: 只删“全文反复出现的外部网站链接”（同一网址 >=3 页且超过半数页、无可见边框）；
+    // 目录/页内跳转和偶尔出现的正文链接不受影响。removeLinks 为全部链接开关，两者独立。
+    bool removeRepeatedUriLinks = true;
+
     // For manual point-and-click target
     TargetFingerprint targetFingerprint;
     
@@ -84,6 +87,9 @@ struct CleanOptions {
         "盗版",                          // 版权提示
     };
 };
+
+// v1.10.6: 点选同款链接时，候选的 elemType 取此值（不是页面内容元素，而是链接注释）。
+static const ASInt32 kWmLinkAnnotCandidate = -2;
 
 struct WatermarkCandidate {
     ASInt32 pageIndex = 0;
@@ -175,6 +181,14 @@ public:
     // True if the element is a marked-content Container tagged as a PDF
     // standard watermark (/Artifact + /Subtype /Watermark).
     static bool isWatermarkMarkedContainer(PDEElement elem);
+
+    // v1.10.6: 链接注释相关。getLinkUri 返回规范化后的外部网址（小写、去掉末尾 /），
+    // 不是“打开网址”类链接时返回空串；outInvisibleBorder（可选）返回该链接是否没有可见边框。
+    static std::string getLinkUri(PDAnnot annot, bool *outInvisibleBorder = nullptr);
+    // 找出全文指向同一网址的全部链接（候选 elemType = kWmLinkAnnotCandidate，bbox 为链接范围）。
+    static std::vector<WatermarkCandidate> findLinksByUri(PDDoc pddoc, const std::string &normUri);
+    // 删除全文指向同一网址的全部链接，返回删除数量。
+    static int removeLinksByUri(PDDoc pddoc, const std::string &normUri);
 
 private:
     // v1.10.5: 单页 PDE 清理（带异常隔离）。返回 false 表示 Acrobat 无法解析/写回本页内容。

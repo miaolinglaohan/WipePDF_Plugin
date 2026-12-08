@@ -1221,10 +1221,150 @@ static bool IsPureDoWrapperStream(const std::string &stm, CosObj pageResources,
     return !outXObjNames.empty();
 }
 
+// ============================================================================
+// v1.10.6: 外部网站链接（Link 注释 + /URI 动作）识别
+// ============================================================================
+
+static std::string ToLowerAscii(std::string s) {
+    for (auto &c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+// 链接是否没有可见边框：/BS /W 0、/Border [.. .. 0] 或 /C []（透明）任一成立。
+// 都没写时按 PDF 规范默认有 1pt 边框，视为可见（宁漏删）。
+static bool LinkBorderInvisible(CosObj annotDict) {
+    CosObj bs = CosDictGet(annotDict, ASAtomFromString("BS"));
+    if (CosObjGetType(bs) == CosDict) {
+        CosObj w = CosDictGet(bs, ASAtomFromString("W"));
+        bool ok = false;
+        double wv = GetCosNumberVal(w, ok);
+        if (ok && wv == 0.0) return true;
+    }
+    CosObj border = CosDictGet(annotDict, ASAtomFromString("Border"));
+    if (CosObjGetType(border) == CosArray && CosArrayLength(border) >= 3) {
+        bool ok = false;
+        double wv = GetCosNumberVal(CosArrayGet(border, 2), ok);
+        if (ok && wv == 0.0) return true;
+    }
+    CosObj color = CosDictGet(annotDict, ASAtomFromString("C"));
+    if (CosObjGetType(color) == CosArray && CosArrayLength(color) == 0) return true;
+    return false;
+}
+
+std::string WatermarkService::getLinkUri(PDAnnot annot, bool *outInvisibleBorder) {
+    if (outInvisibleBorder) *outInvisibleBorder = false;
+    if (!PDAnnotIsValid(annot)) return std::string();
+    if (PDAnnotGetSubtype(annot) != ASAtomFromString("Link")) return std::string();
+    CosObj dict = PDAnnotGetCosObj(annot);
+    if (CosObjGetType(dict) != CosDict) return std::string();
+    CosObj action = CosDictGet(dict, ASAtomFromString("A"));
+    if (CosObjGetType(action) != CosDict) return std::string();
+    CosObj s = CosDictGet(action, ASAtomFromString("S"));
+    if (CosObjGetType(s) != CosName || CosNameValue(s) != ASAtomFromString("URI")) return std::string();
+    CosObj uriObj = CosDictGet(action, ASAtomFromString("URI"));
+    if (CosObjGetType(uriObj) != CosString) return std::string();
+    ASTCount len = 0;
+    char *p = CosStringValue(uriObj, &len);
+    if (!p || len <= 0) return std::string();
+    std::string uri = ToLowerAscii(std::string(p, (size_t)len));
+    while (!uri.empty() && std::isspace((unsigned char)uri.back())) uri.pop_back();
+    size_t st = 0;
+    while (st < uri.size() && std::isspace((unsigned char)uri[st])) ++st;
+    uri = uri.substr(st);
+    while (!uri.empty() && uri.back() == '/') uri.pop_back();
+    if (uri.empty()) return std::string();
+    if (outInvisibleBorder) *outInvisibleBorder = LinkBorderInvisible(dict);
+    return uri;
+}
+
+// 从规范化网址取出用于比对页面文字的主机名（去掉协议、路径、端口和开头的 "www."）。
+static std::string UriHostForText(const std::string &uri) {
+    std::string h = uri;
+    size_t sch = h.find("://");
+    if (sch != std::string::npos) h = h.substr(sch + 3);
+    size_t cut = h.find_first_of("/?#:");
+    if (cut != std::string::npos) h = h.substr(0, cut);
+    if (h.compare(0, 4, "www.") == 0) h = h.substr(4);
+    return h;
+}
+
+static void NormalizeRect(ASFixedRect &r) {
+    if (r.left > r.right) std::swap(r.left, r.right);
+    if (r.bottom > r.top) std::swap(r.bottom, r.top);
+}
+
+std::vector<WatermarkCandidate> WatermarkService::findLinksByUri(PDDoc pddoc, const std::string &normUri) {
+    std::vector<WatermarkCandidate> out;
+    if (!pddoc || normUri.empty()) return out;
+    ASInt32 numPages = PDDocGetNumPages(pddoc);
+    for (ASInt32 p = 0; p < numPages; ++p) {
+        PDPage page = PDDocAcquirePage(pddoc, p);
+        if (!page) continue;
+        ASInt32 n = PDPageGetNumAnnots(page);
+        for (ASInt32 a = 0; a < n; ++a) {
+            PDAnnot annot = PDPageGetAnnot(page, a);
+            if (getLinkUri(annot) != normUri) continue;
+            WatermarkCandidate c;
+            c.pageIndex = p;
+            PDAnnotGetRect(annot, &c.bbox);
+            NormalizeRect(c.bbox);
+            c.selected = true;
+            c.matchType = "Link";
+            c.matchKeyword = normUri;
+            c.elemType = kWmLinkAnnotCandidate;
+            out.push_back(c);
+        }
+        PDPageRelease(page);
+    }
+    return out;
+}
+
+int WatermarkService::removeLinksByUri(PDDoc pddoc, const std::string &normUri) {
+    int removed = 0;
+    if (!pddoc || normUri.empty()) return 0;
+    ASInt32 numPages = PDDocGetNumPages(pddoc);
+    for (ASInt32 p = 0; p < numPages; ++p) {
+        PDPage page = PDDocAcquirePage(pddoc, p);
+        if (!page) continue;
+        for (ASInt32 a = PDPageGetNumAnnots(page) - 1; a >= 0; --a) {
+            PDAnnot annot = PDPageGetAnnot(page, a);
+            if (getLinkUri(annot) == normUri) {
+                PDPageRemoveAnnot(page, a);
+                removed++;
+            }
+        }
+        PDPageRelease(page);
+    }
+    if (removed > 0) PDDocSetFlags(pddoc, PDDocNeedsSave);
+    return removed;
+}
+
+// 内容流里的文字（解码后或原始字节）是否提到了给定主机名之一（不区分大小写）。
+static bool StreamTextMentionsAnyHost(const std::string &stm, CosObj resources,
+                                      const std::vector<std::string> &hosts) {
+    std::vector<StreamTextSegment> segs;
+    bool hasShow = false, hasInv = false;
+    ExtractStreamTextSegments(resources, stm, segs, hasShow, hasInv);
+    for (const auto &seg : segs) {
+        for (const auto &h : hosts) {
+            if (h.empty()) continue;
+            if (ContainsSubstrCaseInsensitive(seg.decodedUtf8, h) ||
+                ContainsSubstrCaseInsensitive(seg.rawBytes, h)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Direct CosArray stream removal for isolated watermark streams (WorkPDF Form XObject streams,
 // isolated pure watermark text streams, and pure Tiling Pattern watermark streams).
 // Bypasses PDPageSetPDEContent to preserve original streams and avoid Acrobat Error 16.
-static bool CleanCosWatermarkStreams(PDPage page, const CleanOptions &opts, CleanResult &outRes) {
+// wmLinkHosts（可选，v1.10.6）：本页上被认定为水印的外部链接所指向的主机名。非空时，
+// “独立存放、只有网址、字号 >= 15.5pt、且提到同一网站”的隐形文字流也按水印删除
+// （隐形文字单独出现时仍按扫描识别文字层保护，见回归样本 T03）。
+static bool CleanCosWatermarkStreams(PDPage page, const CleanOptions &opts, CleanResult &outRes,
+                                     const std::vector<std::string> *wmLinkHosts = nullptr) {
     if (!page) return false;
 
     CosObj pageCos = PDPageGetCosObj(page);
@@ -1341,6 +1481,23 @@ static bool CleanCosWatermarkStreams(PDPage page, const CleanOptions &opts, Clea
             isWatermark = IsPureKeywordTextStream(stmData, resObj, searchKeywords,
                                                   sizeGuardForAscii, allowInvisible,
                                                   rawBytesOnly, 2048, matchedKw);
+            // v1.10.6: 隐形网址 + 同页同网站的水印链接，两样证据同时成立才删除隐形文字流。
+            if (!isWatermark && !allowInvisible && !opts.targetFingerprint.active &&
+                wmLinkHosts && !wmLinkHosts->empty()) {
+                std::vector<std::string> urlKeywords;
+                for (const auto &kw : searchKeywords) {
+                    if (!kw.empty() && IsAsciiString(kw)) urlKeywords.push_back(kw);
+                }
+                std::string kw2;
+                if (!urlKeywords.empty() &&
+                    IsPureKeywordTextStream(stmData, resObj, urlKeywords, true, true, false, 2048, kw2) &&
+                    StreamTextMentionsAnyHost(stmData, resObj, *wmLinkHosts)) {
+                    isWatermark = true;
+                    matchedKw = kw2;
+                    WmDiagLog("CleanCos: invisible URL text stream removed together with its watermark link (kw=%s)",
+                              kw2.c_str());
+                }
+            }
         }
 
         if (isWatermark) {
@@ -1805,12 +1962,58 @@ CleanResult WatermarkService::cleanDocument(PDDoc pddoc, const CleanOptions &opt
 
     ASInt32 numPages = PDDocGetNumPages(pddoc);
 
+    // v1.10.6: 先统计全文的外部网站链接：同一网址（无可见边框）出现在 >=3 页且超过半数页，
+    // 才认定为水印链接。目录、页内跳转（非 URI 动作）从不计入。
+    std::set<std::string> wmLinkUris;
+    if (!opts.removeLinks && opts.removeRepeatedUriLinks && !opts.targetFingerprint.active) {
+        std::map<std::string, int> pagesWithUri;
+        for (ASInt32 p = 0; p < numPages; ++p) {
+            PDPage page = PDDocAcquirePage(pddoc, p);
+            if (!page) continue;
+            std::set<std::string> onPage;
+            ASInt32 n = PDPageGetNumAnnots(page);
+            for (ASInt32 a = 0; a < n; ++a) {
+                bool invisible = false;
+                std::string uri = getLinkUri(PDPageGetAnnot(page, a), &invisible);
+                if (!uri.empty() && invisible) onPage.insert(uri);
+            }
+            for (const auto &u : onPage) pagesWithUri[u]++;
+            PDPageRelease(page);
+        }
+        for (const auto &kv : pagesWithUri) {
+            if (kv.second >= 3 && kv.second * 2 > numPages) {
+                wmLinkUris.insert(kv.first);
+                WmDiagLog("cleanDocument: repeated external link treated as watermark: %s (%d of %d pages)",
+                          kv.first.c_str(), kv.second, (int)numPages);
+            }
+        }
+    }
+
     for (ASInt32 p = 0; p < numPages; ++p) {
         PDPage page = PDDocAcquirePage(pddoc, p);
         if (!page) continue;
 
         ASFixedRect cropBox;
         PDPageGetCropBox(page, &cropBox);
+
+        // 1b. v1.10.6: 删除被认定为水印的重复外部链接，并记下其网站，供隐形网址文字判定使用。
+        std::vector<std::string> pageWmHosts;
+        if (!wmLinkUris.empty()) {
+            for (ASInt32 a = PDPageGetNumAnnots(page) - 1; a >= 0; --a) {
+                PDAnnot annot = PDPageGetAnnot(page, a);
+                bool invisible = false;
+                std::string uri = getLinkUri(annot, &invisible);
+                if (uri.empty() || !invisible || wmLinkUris.count(uri) == 0) continue;
+                std::string host = UriHostForText(uri);
+                if (!host.empty() &&
+                    std::find(pageWmHosts.begin(), pageWmHosts.end(), host) == pageWmHosts.end()) {
+                    pageWmHosts.push_back(host);
+                }
+                PDPageRemoveAnnot(page, a);
+                totalRes.removedLinks++;
+                totalRes.totalRemoved++;
+            }
+        }
 
         // 1. Remove Link Annotations
         if (opts.removeLinks) {
@@ -1830,7 +2033,7 @@ CleanResult WatermarkService::cleanDocument(PDDoc pddoc, const CleanOptions &opt
 
         // 2. Direct CosArray stream removal (bypasses PDPageSetPDEContent to prevent Error 16)
         CleanResult cosRes;
-        if (CleanCosWatermarkStreams(page, opts, cosRes)) {
+        if (CleanCosWatermarkStreams(page, opts, cosRes, &pageWmHosts)) {
             totalRes.add(cosRes);
             PDPageRelease(page);
             continue;

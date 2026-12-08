@@ -433,6 +433,84 @@ bool SelectionTool::HandleBoxDrag(AVPageView pageView, const AVDevRect &dragRect
     }
 }
 
+// v1.10.6: 点选外部网站链接。点击位置落在“打开网址”类链接上时，找出全文指向同一网址的链接，
+// 红框标出链接范围（即实际删除范围），确认后只删除这些链接本身，页面文字和图片不动。
+// 返回 -1：点击处没有这类链接（交给原流程）；0：已处理但未删除；1：已删除。
+static int TryHandleLinkPick(AVPageView pageView, PDPage page, const ASFixedPoint &pagePt) {
+    std::string uri;
+    ASFixedRect hitRect = {0, 0, 0, 0};
+    ASInt32 n = PDPageGetNumAnnots(page);
+    for (ASInt32 a = n - 1; a >= 0; --a) {
+        PDAnnot annot = PDPageGetAnnot(page, a);
+        std::string u = WatermarkService::getLinkUri(annot);
+        if (u.empty()) continue;
+        ASFixedRect r;
+        PDAnnotGetRect(annot, &r);
+        if (r.left > r.right) std::swap(r.left, r.right);
+        if (r.bottom > r.top) std::swap(r.bottom, r.top);
+        if (pagePt.h >= r.left && pagePt.h <= r.right && pagePt.v >= r.bottom && pagePt.v <= r.top) {
+            uri = u;
+            hitRect = r;
+            break;
+        }
+    }
+    if (uri.empty()) return -1;
+
+    AVDoc avDoc = AVAppGetActiveDoc();
+    PDDoc pdDoc = avDoc ? AVDocGetPDDoc(avDoc) : NULL;
+    if (!pdDoc) return 0;
+    ASInt32 pageIndex = AVPageViewGetPageNum(pageView);
+    DiagLog("HandleClick: link hit uri=%s", uri.c_str());
+
+    std::vector<WatermarkCandidate> cands = WatermarkService::findLinksByUri(pdDoc, uri);
+    std::vector<ASInt32> pages;
+    for (const auto &c : cands) {
+        if (std::find(pages.begin(), pages.end(), c.pageIndex) == pages.end()) pages.push_back(c.pageIndex);
+    }
+
+    g_State.active = true;
+    g_State.pddoc = pdDoc;
+    g_State.hitPageIndex = pageIndex;
+    g_State.hitBBox = hitRect;
+    g_State.candidates = cands;
+    AVPageViewInvalidateRect(pageView, NULL);
+    AVPageViewDrawNow(pageView);
+
+    std::wstring msg = L"【已在页面上用红色矩形框标出选中的链接】\n\n";
+    msg += L"  - 目标类型：网页链接（点击后会打开网站）\n";
+    msg += L"  - 指向网址：" + Utf8ToWString(uri) + L"\n";
+    msg += L"\n全篇文档共有 " + std::to_wstring(cands.size()) + L" 处链接指向这个网址（分布在 " +
+           std::to_wstring(pages.size()) + L" 页）。\n";
+    msg += L"只删除链接本身（点击跳转的功能），页面上的文字和图片不受影响。\n\n";
+    msg += L"【是】—— 删除所有红框标出的同网址链接（自动创建备份）\n";
+    msg += L"【否】—— 误选/取消，清除红框标记退出";
+
+    int choice = MessageBoxW(NULL, msg.c_str(), L"WipePDF 链接删除确认", MB_YESNO | MB_ICONQUESTION);
+    if (choice != IDYES) {
+        ClearHighlight(pageView);
+        return 0;
+    }
+
+    std::wstring backupPath = WatermarkService::BackupDocumentToTemp(pdDoc);
+    if (backupPath.empty()) {
+        ClearHighlight(pageView);
+        MessageBoxW(NULL,
+            L"安全备份创建失败，为保护您的文档，本次没有做任何修改。\n"
+            L"请检查磁盘空间或临时目录（%TEMP%）是否可写后重试。",
+            L"WipePDF 备份失败", MB_OK | MB_ICONERROR);
+        return 0;
+    }
+
+    int removed = WatermarkService::removeLinksByUri(pdDoc, uri);
+    ClearHighlight(pageView);
+
+    std::wstring fin = L"链接删除完成！\n\n共删除 " + std::to_wstring(removed) + L" 处指向该网址的链接。\n\n⚠️ 重要提示：\n";
+    fin += L"  - 操作前已自动备份原文档到：\n    " + backupPath + L"\n    如误删可用该文件恢复。\n";
+    fin += L"  - 删除会直接修改当前文档，如需保留请按 Ctrl+S 保存。";
+    MessageBoxW(NULL, fin.c_str(), L"WipePDF 链接删除成功", MB_OK | MB_ICONINFORMATION);
+    return removed > 0 ? 1 : 0;
+}
+
 bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
     PDPage page = AVPageViewGetPage(pageView);
     if (!page) return false;
@@ -454,6 +532,8 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
     PDEContent content = acquired;
     if (parseFailed) {
         DiagLog("HandleClick: page content cannot be parsed by Acrobat");
+        int linkRes = TryHandleLinkPick(pageView, page, pagePt); // 链接不依赖页面内容解析
+        if (linkRes >= 0) return linkRes == 1;
         MessageBoxW(NULL,
             L"这一页的内容写法不规范，Acrobat 无法逐项解析，因此不能在这一页上点选水印。\n"
             L"本次没有做任何修改。\n\n"
@@ -648,6 +728,14 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
     }
 
     PDPageReleasePDEContent(page, gExtensionID);
+
+    // v1.10.6: 点中的只是整页底图、整页图形或隐形文字（优先级 < 30）时，若该处有外部网站链接，
+    // 优先处理链接；点中可见的普通文字/图片/图形时仍按原流程处理页面元素。
+    int bestPriority = hits.empty() ? 0 : hits[0].priority;
+    if (bestPriority < 30) {
+        int linkRes = TryHandleLinkPick(pageView, page, pagePt);
+        if (linkRes >= 0) return linkRes == 1;
+    }
 
     DiagLog("HandleClick final: fp.active=%d type=%d", fp.active ? 1 : 0, fp.type);
 
