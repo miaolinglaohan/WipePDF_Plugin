@@ -50,7 +50,8 @@ struct TargetFingerprint {
     bool isPattern = false;
     
     // For Text
-    std::string textContent;
+    std::string textContent;   // 字体内部编码的原始字节，用于比对，不能直接显示
+    std::wstring displayText;  // v1.10.7: 按字体编码表还原出的可读文字，仅用于提示框显示；空表示无法还原
 };
 
 struct CleanOptions {

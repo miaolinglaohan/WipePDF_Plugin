@@ -183,8 +183,19 @@ ASBool ACCB1 SelectionTool::AdjustCursorProc(AVTool tool, AVPageView pageView, A
 }
 
 
+// v1.10.7: 一次点选/框选流程（含确认框、备份保存、执行删除、结果框）进行期间，Acrobat 仍会把
+// 新的鼠标点击交给本工具处理（备份保存和提示框都会处理窗口消息）。以前这些点击会嵌套启动新的
+// 点选流程，与正在进行的删除互相干扰（实测可导致某页漏删）。现在流程未结束时一律忽略新的点击。
+static bool g_PickBusy = false;
+
 ASBool ACCB1 SelectionTool::DoClickProc(AVTool tool, AVPageView pageView, ASInt16 x, ASInt16 y, ASInt16 flags, ASInt16 clickNo) {
     if (!pageView) return true;
+    if (g_PickBusy) {
+        DiagLog("DoClickProc: click ignored, previous pick/clean still in progress");
+        MessageBeep(MB_OK);
+        return true;
+    }
+    g_PickBusy = true;
 
     // Acrobat native marquee drag routine:
     // Tracks dragging with a live marquee rectangle while left mouse button is pressed.
@@ -195,14 +206,22 @@ ASBool ACCB1 SelectionTool::DoClickProc(AVTool tool, AVPageView pageView, ASInt1
     int dragW = std::abs((int)dragRect.right - (int)dragRect.left);
     int dragH = std::abs((int)dragRect.bottom - (int)dragRect.top);
 
-    bool confirmed = false;
-    if (dragW >= 5 && dragH >= 5) {
-        // User dragged out a rubberband box -> Option D (Box Selection) & Option A (Whiteout Patch)
-        confirmed = HandleBoxDrag(pageView, dragRect);
-    } else {
-        // User single-clicked at (x, y) -> Point-and-click hit testing
-        confirmed = HandleClick(pageView, x, y);
-    }
+    volatile bool confirmed = false;
+    DURING
+        if (dragW >= 5 && dragH >= 5) {
+            // User dragged out a rubberband box -> Option D (Box Selection) & Option A (Whiteout Patch)
+            confirmed = HandleBoxDrag(pageView, dragRect);
+        } else {
+            // User single-clicked at (x, y) -> Point-and-click hit testing
+            confirmed = HandleClick(pageView, x, y);
+        }
+    HANDLER
+        // 流程中出现未预料的异常：清掉红框并解除忙碌状态，避免工具从此失灵。
+        DiagLog("DoClickProc: pick flow raised err=%d", (int)ERRORCODE);
+        ClearHighlight(pageView);
+        confirmed = false;
+    END_HANDLER
+    g_PickBusy = false;
 
     // Restore the previously active tool after the pick-and-confirm flow.
     // This keeps the tool one-shot, matching the "点选同款删除" interaction.
@@ -431,6 +450,69 @@ bool SelectionTool::HandleBoxDrag(AVPageView pageView, const AVDevRect &dragRect
         MessageBoxW(NULL, L"涂白遮罩应用失败，请检查文档是否被加密或只读保护。", L"WipePDF 错误", MB_OK | MB_ICONERROR);
         return false;
     }
+}
+
+// v1.10.7: 把一段文字的原始字节按其字体的编码表还原成可读文字（仅供提示框显示）。
+// 还原失败或结果含控制字符时返回空串，由调用方显示占位说明。
+static std::wstring DecodeRunForDisplay(PDEText text, ASInt32 run, const std::string &raw) {
+    if (raw.empty()) return std::wstring();
+    ASUns8 * volatile out = NULL;
+    volatile ASInt32 outLen = 0;
+    ASUns8 *in = (ASUns8 *)ASmalloc((os_size_t)raw.size());
+    if (!in) return std::wstring();
+    memcpy(in, raw.data(), raw.size());
+    ASInt32 inLen = (ASInt32)raw.size();
+    DURING
+        PDEFont pdeFont = PDETextGetFont(text, kPDETextRun, run);
+        if (pdeFont) {
+            CosObj fontCos;
+            PDEFontGetCosObj(pdeFont, &fontCos);
+            PDFont font = PDFontFromCosObj(fontCos);
+            if (font) {
+                ASInt32 need = PDFontXlateToUCS(font, in, inLen, NULL, 0);
+                if (need > 0 && need < 64 * 1024) {
+                    out = (ASUns8 *)ASmalloc((os_size_t)need + 2);
+                    if (out) outLen = PDFontXlateToUCS(font, in, inLen, out, need);
+                }
+            }
+        }
+    HANDLER
+        outLen = 0;
+    END_HANDLER
+    ASfree(in);
+
+    std::wstring result;
+    if (out && outLen >= 2) {
+        ASInt32 i = 0;
+        if (out[0] == 0xFE && out[1] == 0xFF) i = 2; // 跳过 UTF-16BE 字节序标记
+        for (; i + 1 < outLen; i += 2) {
+            wchar_t ch = (wchar_t)((out[i] << 8) | out[i + 1]);
+            if (ch == 0) continue;
+            if (ch < 0x20 || ch == 0xFFFD) { result.clear(); break; } // 含控制字符：视为还原失败
+            result.push_back(ch);
+        }
+    }
+    if (out) ASfree(out);
+    return result;
+}
+
+// v1.10.7: 提示框里显示的文字内容。优先用还原出的可读文字；否则原始字节是合法 UTF-8 且
+// 不含控制字符时直接显示；都不行就显示占位说明（避免乱码，也避免中途的 0 字节截断整条消息）。
+static std::wstring TextForDisplay(const TargetFingerprint &fp) {
+    std::wstring w = fp.displayText;
+    if (w.empty() && !fp.textContent.empty()) {
+        bool clean = true;
+        for (unsigned char c : fp.textContent) {
+            if (c < 0x20) { clean = false; break; }
+        }
+        if (clean && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, fp.textContent.c_str(),
+                                         (int)fp.textContent.size(), NULL, 0) > 0) {
+            w = Utf8ToWString(fp.textContent);
+        }
+    }
+    if (w.empty()) return L"（该字体使用内部编码，无法直接显示文字）";
+    if (w.size() > 60) w = w.substr(0, 60) + L"…";
+    return w;
 }
 
 // v1.10.6: 点选外部网站链接。点击位置落在“打开网址”类链接上时，找出全文指向同一网址的链接，
@@ -689,6 +771,7 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
                 hit.fp.active = true;
                 hit.fp.type = kPDEText;
                 hit.fp.textContent = buf;
+                hit.fp.displayText = DecodeRunForDisplay((PDEText)elem, hitRun, buf);
 
                 hit.elemBBox = bbox;
                 hit.bbox = runBBox;
@@ -834,7 +917,7 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
             msg += L"  - 目标类型：矢量图形\n  - 尺寸：" + std::to_wstring(fp.bboxWidth) + L" x " + std::to_wstring(fp.bboxHeight) + L"\n";
             if (fp.isPattern) msg += L"  - 填充：图案填充\n";
         } else if (fp.type == kPDEText) {
-            std::wstring wcontent = wipepdf::Utf8ToWString(fp.textContent);
+            std::wstring wcontent = TextForDisplay(fp);
             msg += L"  - 目标类型：文本\n  - 内容：" + wcontent + L"\n";
         }
 
@@ -894,7 +977,9 @@ bool SelectionTool::HandleClick(AVPageView pageView, ASInt16 x, ASInt16 y) {
             }
 
             // Execute removal plan
-            wipepdf::CleanResult cleanRes = wipepdf::WatermarkService::executePlan(pdDoc, g_State.candidates, opts);
+            // v1.10.7: 用计划的副本执行，红框状态在执行期间被清除也不影响删除范围。
+            std::vector<wipepdf::WatermarkCandidate> plan = g_State.candidates;
+            wipepdf::CleanResult cleanRes = wipepdf::WatermarkService::executePlan(pdDoc, plan, opts);
 
             // Clear highlights and force refresh
             ClearHighlight(pageView);
