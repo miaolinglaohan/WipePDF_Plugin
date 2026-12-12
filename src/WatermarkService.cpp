@@ -1936,6 +1936,55 @@ static bool ReplacePageContentStream(PDPage page, CosObj contentsObj, ASInt32 st
     return ok;
 }
 
+// v1.10.9: 涂白兜底——Acrobat 的 PDE 图层写不动本页（错误16）时，直接在 Cos 层往页面内容
+// 末尾追加一条“白色矩形填充”流，绕开 PDPageSetPDEContent。rect 为页面用户空间坐标（pt）。
+// 追加在最后，保证白块画在最上层，覆盖其下的水印文字与扫描底图。
+static bool AppendWhiteRectCosStream(PDPage page, const ASFixedRect &rect) {
+    CosObj pageCos = PDPageGetCosObj(page);
+    if (CosObjGetType(pageCos) != CosDict) return false;
+    CosDoc cosDoc = CosObjGetDoc(pageCos);
+
+    float l = ASFixedToFloat(rect.left), b = ASFixedToFloat(rect.bottom);
+    float w = ASFixedToFloat(rect.right - rect.left);
+    float h = ASFixedToFloat(rect.top - rect.bottom);
+    if (w <= 0.0f || h <= 0.0f) return false;
+
+    char body[256];
+    int n = snprintf(body, sizeof(body),
+                     "\nq\n1 1 1 rg\n%.2f %.2f %.2f %.2f re\nf\nQ\n", l, b, w, h);
+    if (n <= 0) return false;
+
+    volatile bool ok = false;
+    ASStm volatile mem = NULL;
+    DURING
+        mem = ASMemStmRdOpen(body, (ASArraySize)n);
+        CosObj attrs = CosNewDict(cosDoc, false, 1);
+        CosDictPut(attrs, ASAtomFromString("Filter"),
+                   CosNewName(cosDoc, false, ASAtomFromString("FlateDecode")));
+        CosObj newStm = CosNewStream(cosDoc, true, mem, 0, true, attrs, CosNewNull(), (CosByteMax)n);
+        ASStmClose(mem);
+        mem = NULL;
+
+        CosObj contentsObj = CosDictGet(pageCos, ASAtomFromString("Contents"));
+        if (CosObjGetType(contentsObj) == CosArray) {
+            CosArrayInsert(contentsObj, CosArrayLength(contentsObj), newStm);
+        } else if (CosObjGetType(contentsObj) == CosStream) {
+            CosObj arr = CosNewArray(cosDoc, false, 2);
+            CosArrayInsert(arr, 0, contentsObj);
+            CosArrayInsert(arr, 1, newStm);
+            CosDictPut(pageCos, ASAtomFromString("Contents"), arr);
+        } else {
+            CosDictPut(pageCos, ASAtomFromString("Contents"), newStm);
+        }
+        // 通知 Acrobat：本页内容已直接在 Cos 层改动，请重新渲染（否则屏幕仍显示旧缓存）。
+        PDPageNotifyContentsDidChange(page);
+        ok = true;
+    HANDLER
+        if (mem) ASStmClose(mem);
+    END_HANDLER
+    return ok;
+}
+
 // 备用清理入口（仅一键清除使用）：Acrobat 无法逐项解析本页时，直接在内容流里删除水印块调用。
 // 返回 true 表示确实删除了东西。
 static bool CleanCosWatermarkDoCalls(PDPage page, ASInt32 pageIndex, const CleanOptions &opts, CleanResult &outRes) {
@@ -2919,6 +2968,11 @@ std::vector<WatermarkCandidate> WatermarkService::scanDocument(PDDoc pddoc, cons
         PDEContent content = SafeAcquirePDEContent(page, p, "scanDocument", parseFailed);
         if (parseFailed && outSkippedPages) (*outSkippedPages)++;
         if (content) {
+            // v1.10.9: 逐页隔离扫描异常。某页内容虽能 acquire，但深入解析（如进入写法
+            // 不规范的 Form）时仍可能抛错误16；此前未隔离会导致整个点选流程被静默中断
+            // （表现为“点了没反应”）。这里拦下单页异常、计入“跳过页”，不影响其余页面扫描。
+            volatile ASInt32 vpForLog = p;
+            DURING
             ASInt32 numElems = PDEContentGetNumElems(content);
             for (ASInt32 i = 0; i < numElems; ++i) {
                 PDEElement elem = PDEContentGetElem(content, i);
@@ -2990,6 +3044,11 @@ std::vector<WatermarkCandidate> WatermarkService::scanDocument(PDDoc pddoc, cons
                     scanContainer(p, elem, opts, cropBox, candidates);
                 }
             }
+            HANDLER
+                if (outSkippedPages) (*outSkippedPages)++;
+                WmDiagLog("scanDocument: page %d element scan raised err=%d, skipped",
+                          (int)vpForLog + 1, (int)ERRORCODE);
+            END_HANDLER
             PDPageReleasePDEContent(page, gExtensionID);
         }
         PDPageRelease(page);
@@ -3248,46 +3307,16 @@ WhiteoutResult WatermarkService::applyWhiteoutPatch(PDDoc pddoc, const ASFixedRe
         if (patchRect.left > patchRect.right) std::swap(patchRect.left, patchRect.right);
         if (patchRect.bottom > patchRect.top) std::swap(patchRect.bottom, patchRect.top);
 
-        bool parseFailed = false;
-        PDEContent content = SafeAcquirePDEContent(page, i, "applyWhiteoutPatch", parseFailed);
-        if (parseFailed) res.skippedPages++;
-        if (content) {
-            PDEPath path = PDEPathCreate();
-            if (path) {
-                ASInt32 pathData[] = {
-                    kPDEMoveTo,   patchRect.left,  patchRect.bottom,
-                    kPDELineTo,   patchRect.right, patchRect.bottom,
-                    kPDELineTo,   patchRect.right, patchRect.top,
-                    kPDELineTo,   patchRect.left,  patchRect.top,
-                    kPDEClosePath
-                };
-                PDEPathSetData(path, pathData, sizeof(pathData));
-                PDEPathSetPaintOp(path, kPDEFill);
-
-                PDEColorSpace cs = PDEColorSpaceCreateFromName(ASAtomFromString("DeviceRGB"));
-                PDEGraphicState gState;
-                memset(&gState, 0, sizeof(gState));
-                gState.fillColorSpec.space = cs;
-                gState.fillColorSpec.value.color[0] = fixedOne; // R = 1.0 (white)
-                gState.fillColorSpec.value.color[1] = fixedOne; // G = 1.0 (white)
-                gState.fillColorSpec.value.color[2] = fixedOne; // B = 1.0 (white)
-                PDEElementSetGState((PDEElement)path, &gState, sizeof(gState));
-                if (cs) {
-                    PDERelease((PDEObject)cs);
-                }
-
-                // Add to content stream at the end so it overlays the fused raster watermark
-                PDEContentAddElem(content, kPDEAfterLast, (PDEElement)path);
-
-                if (SafeSetPDEContent(page, i, "applyWhiteoutPatch")) {
-                    res.pagesPatched++;
-                } else {
-                    res.skippedPages++;
-                }
-
-                PDERelease((PDEObject)path);
-            }
-            SafeReleasePDEContent(page);
+        // v1.10.9: 统一用 Cos 层在内容末尾追加“白色矩形”遮罩。
+        // 此前用 PDE（PDPageSetPDEContent）在写法不规范的页上会“假成功”——不报错却没真正写入，
+        // 导致遮罩看似应用实则没盖上。Cos 层直接追加内容流稳定可靠（与一键清除的备用删除同一思路），
+        // 对正常页与不规范页一致生效；AppendWhiteRectCosStream 内部会通知 Acrobat 内容已变以便重绘。
+        bool patched = AppendWhiteRectCosStream(page, patchRect);
+        if (patched) {
+            PDDocSetFlags(pddoc, PDDocNeedsSave);
+            res.pagesPatched++;
+        } else {
+            res.skippedPages++;
         }
         PDPageRelease(page);
     }
