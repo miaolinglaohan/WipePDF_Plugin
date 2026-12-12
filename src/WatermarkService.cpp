@@ -198,6 +198,62 @@ static bool IsPureUrlText(const std::string &text, const std::vector<std::string
     return hasUrlToken;
 }
 
+// v1.10.8 改进1: 判断一段文字里是否“确实含有一个网址”（www.x.y 或 label.顶级域）。
+// 只按 ASCII 的域名结构识别：CID/子集字体返回的高位字节不会凑出 "www." 或 ".com"，
+// 所以即便 run 文字是中英文混排甚至含乱码也不会误中；"图3.9""GB/T 1.1""5.3.2" 也不会命中。
+static bool ContainsWebAddress(const std::string &text) {
+    std::string low = text;
+    for (auto &c : low) c = (char)std::tolower((unsigned char)c);
+    if (low.find("://") != std::string::npos) return true;
+    size_t w = 0;
+    while ((w = low.find("www.", w)) != std::string::npos) {
+        size_t after = w + 4;
+        if (after < low.size() && std::isalnum((unsigned char)low[after])) return true;
+        w = after;
+    }
+    static const char *tlds[] = {"com","cn","net","org","cc","co","vip","top","xyz",
+                                 "info","site","online","club","biz","pro","gov","edu","io"};
+    for (const char *tld : tlds) {
+        std::string dot = std::string(".") + tld;
+        size_t pos = 0;
+        while ((pos = low.find(dot, pos)) != std::string::npos) {
+            size_t e = pos + dot.size();
+            bool endOk = (e >= low.size()) || !std::isalnum((unsigned char)low[e]);
+            bool labelOk = (pos > 0) &&
+                           (std::isalnum((unsigned char)low[pos - 1]) || low[pos - 1] == '-');
+            bool hasAlpha = false;
+            long k = (long)pos - 1;
+            while (k >= 0 && (std::isalnum((unsigned char)low[k]) || low[k] == '-')) {
+                if (std::isalpha((unsigned char)low[k])) hasAlpha = true;
+                --k;
+            }
+            if (endOk && labelOk && hasAlpha) return true;
+            pos = e;
+        }
+    }
+    return false;
+}
+
+// v1.10.8 改进1: 文字填充色是否为“浅灰/白”等水印惯用的浅色；黑色或深色正文返回 false。
+static bool IsLightFillColor(const PDEGraphicState &gs) {
+    if (gs.fillColorSpec.space == NULL) return false;
+    ASAtom nm = PDEColorSpaceGetName(gs.fillColorSpec.space);
+    const ASFixed *c = gs.fillColorSpec.value.color;
+    auto F = [](ASFixed v) { return ASFixedToFloat(v); };
+    if (nm == ASAtomFromString("DeviceGray") || nm == ASAtomFromString("G")) {
+        return F(c[0]) >= 0.30f;
+    }
+    if (nm == ASAtomFromString("DeviceRGB") || nm == ASAtomFromString("RGB")) {
+        return 0.30f * F(c[0]) + 0.59f * F(c[1]) + 0.11f * F(c[2]) >= 0.30f;
+    }
+    if (nm == ASAtomFromString("DeviceCMYK") || nm == ASAtomFromString("CMYK")) {
+        float k = F(c[3]);
+        float r = (1 - F(c[0])) * (1 - k), g = (1 - F(c[1])) * (1 - k), b = (1 - F(c[2])) * (1 - k);
+        return 0.30f * r + 0.59f * g + 0.11f * b >= 0.30f;
+    }
+    return false; // 其他色彩空间保守按非浅色，避免误删
+}
+
 // Match a keyword against a PDF text-run's raw bytes. Keywords come in as
 // standard UTF-8; the run bytes can be WinAnsi/Latin-1, GBK, UTF-16BE or
 // UTF-16LE depending on how the producer embedded the text. ASCII/URL
@@ -646,6 +702,9 @@ struct StreamTextSegment {
     std::string decodedUtf8;
     double tfSize = 0.0;
     double tmScale = 1.0;
+    // v1.10.8 改进1: 该段文字的填充色亮度（0=黑 … 1=白）。PDF 默认填充色为黑，故默认 0.0；
+    // -1.0 表示无法判定（Pattern/ICC 等）——保守按非浅色处理。
+    double fillLum = 0.0;
 };
 
 static bool ParsePdfNumber(const std::string &tok, double &outVal) {
@@ -682,6 +741,7 @@ static void ExtractStreamTextSegments(CosObj resources, const std::string &stm,
     std::string lastName;
     double curTfSize = 0.0;
     double curTmScale = 1.0;
+    double curFillLum = 0.0; // v1.10.8 改进1: 当前填充色亮度（PDF 默认黑=0）
     bool inBT = false;
     bool inArray = false;
     std::string pendingRaw;
@@ -760,7 +820,26 @@ static void ExtractStreamTextSegments(CosObj resources, const std::string &stm,
             continue;
         }
 
-        if (tok == "Tf") {
+        if (tok == "g") {
+            // 小写 g/rg/k 设置“填充色”（大写 G/RG/K 是描边色，忽略）。
+            if (!numStack.empty()) curFillLum = numStack.back();
+        } else if (tok == "rg") {
+            if (numStack.size() >= 3) {
+                size_t b = numStack.size() - 3;
+                curFillLum = 0.30 * numStack[b] + 0.59 * numStack[b + 1] + 0.11 * numStack[b + 2];
+            }
+        } else if (tok == "k") {
+            if (numStack.size() >= 4) {
+                size_t b = numStack.size() - 4;
+                double kk = numStack[b + 3];
+                double r = (1 - numStack[b]) * (1 - kk);
+                double gg = (1 - numStack[b + 1]) * (1 - kk);
+                double bb = (1 - numStack[b + 2]) * (1 - kk);
+                curFillLum = 0.30 * r + 0.59 * gg + 0.11 * bb;
+            }
+        } else if (tok == "sc" || tok == "scn" || tok == "cs") {
+            curFillLum = -1.0; // 未知色彩空间，保守按非浅色
+        } else if (tok == "Tf") {
             if (!lastName.empty()) activeFont = lastName;
             if (!numStack.empty()) curTfSize = std::fabs(numStack.back());
         } else if (tok == "Tm") {
@@ -800,6 +879,7 @@ static void ExtractStreamTextSegments(CosObj resources, const std::string &stm,
                 seg.decodedUtf8 = pendingDecoded;
                 seg.tfSize = curTfSize;
                 seg.tmScale = curTmScale;
+                seg.fillLum = curFillLum;
                 outSegments.push_back(std::move(seg));
                 pendingRaw.clear();
                 pendingDecoded.clear();
@@ -1154,6 +1234,19 @@ static bool IsPureKeywordTextStream(const std::string &stm, CosObj resources,
                         break;
                     }
                 }
+            }
+        }
+
+        // v1.10.8 改进1: 关键词未命中时，再按“网址结构 + 浅色 + 字号达标”判定（仅一键模式）。
+        // 可清除混在中文里、靠固定关键词表抓不到的盗版站链接（如 "库七七 www.kqqw.com 标准下载"）；
+        // 黑色正文（默认亮度 0，含 T07/T16 等黑色含网址文本）因非浅色被排除，T13 的正文段因不含网址被排除。
+        if (!segMatched && !rawBytesOnly && sizeGuardForAscii) {
+            bool sizeOK = (allowInvisible && hasInvisible) || effectiveSize >= 15.5;
+            bool light = seg.fillLum >= 0.30;
+            if (sizeOK && light &&
+                (ContainsWebAddress(seg.decodedUtf8) || ContainsWebAddress(seg.rawBytes))) {
+                segMatched = true;
+                if (outKeyword.empty()) outKeyword = "URL\xe6\xb0\xb4\xe5\x8d\xb0"; // "URL水印"
             }
         }
 
@@ -1962,8 +2055,10 @@ CleanResult WatermarkService::cleanDocument(PDDoc pddoc, const CleanOptions &opt
 
     ASInt32 numPages = PDDocGetNumPages(pddoc);
 
-    // v1.10.6: 先统计全文的外部网站链接：同一网址（无可见边框）出现在 >=3 页且超过半数页，
-    // 才认定为水印链接。目录、页内跳转（非 URI 动作）从不计入。
+    // v1.10.6: 先统计全文的外部网站链接：同一网址（无可见边框）反复出现，才认定为水印链接。
+    // 目录、页内跳转（非 URI 动作）从不计入。
+    // v1.10.8 改进2: 门槛从“过半页”放宽到“>=3 页且 >= 页数的 1/3”，
+    // 覆盖 117/235 这类“接近半数但差一点”的隐形链接水印；仍只限隐形边框的外部链接。
     std::set<std::string> wmLinkUris;
     if (!opts.removeLinks && opts.removeRepeatedUriLinks && !opts.targetFingerprint.active) {
         std::map<std::string, int> pagesWithUri;
@@ -1981,7 +2076,7 @@ CleanResult WatermarkService::cleanDocument(PDDoc pddoc, const CleanOptions &opt
             PDPageRelease(page);
         }
         for (const auto &kv : pagesWithUri) {
-            if (kv.second >= 3 && kv.second * 2 > numPages) {
+            if (kv.second >= 3 && kv.second * 3 >= numPages) {
                 wmLinkUris.insert(kv.first);
                 WmDiagLog("cleanDocument: repeated external link treated as watermark: %s (%d of %d pages)",
                           kv.first.c_str(), kv.second, (int)numPages);
@@ -2434,6 +2529,27 @@ std::vector<ASInt32> WatermarkService::getWatermarkTextRuns(PDEText text, const 
                             runMatched = true;
                             break;
                         }
+                    }
+                }
+
+                // v1.10.8 改进1: 含完整网址 + 水印样式（浅灰/白/半透明）+ 字号达标 → 判为网址水印。
+                // 不受 asciiOnly / “纯网址”闸限制，可清除混在中文里的盗版站链接
+                // （如 "库七七 www.kqqw.com 标准下载"、斜向白字 www.bzfxw.com）。黑色正文因非浅色被排除，
+                // 正文里偶尔出现的网址也因字号守卫（<15.5pt）而保留，符合“宁漏删不误删”。
+                if (!runMatched && opts.removeKeywordText && ContainsWebAddress(s)) {
+                    bool sizeOK = isInvisibleRun || (fontSize >= 15.5f);
+                    bool styled = isInvisibleRun;
+                    if (!styled) {
+                        PDEGraphicState gsRun;
+                        memset(&gsRun, 0, sizeof(gsRun));
+                        PDETextGetGState(text, kPDETextRun, r, &gsRun, sizeof(gsRun));
+                        styled = IsLightFillColor(gsRun);
+                    }
+                    if (sizeOK && styled) {
+                        outMatchedType = "Keyword";
+                        outMatchedKeyword = "URL水印";
+                        matchedRuns.push_back(r);
+                        runMatched = true;
                     }
                 }
 
