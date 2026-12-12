@@ -6,6 +6,7 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <string>
@@ -1936,6 +1937,125 @@ static bool ReplacePageContentStream(PDPage page, CosObj contentsObj, ASInt32 st
     return ok;
 }
 
+// ---- 二维仿射矩阵（PDF cm：点为行向量，point·M = (a*x+c*y+e, b*x+d*y+f)） ----
+struct WmAffine { double a, b, c, d, e, f; };
+// 返回 A·B（A 先作用于点）
+static WmAffine WmAffineMul(const WmAffine &A, const WmAffine &B) {
+    WmAffine r;
+    r.a = A.a * B.a + A.b * B.c;
+    r.b = A.a * B.b + A.b * B.d;
+    r.c = A.c * B.a + A.d * B.c;
+    r.d = A.c * B.b + A.d * B.d;
+    r.e = A.e * B.a + A.f * B.c + B.e;
+    r.f = A.e * B.b + A.f * B.d + B.f;
+    return r;
+}
+static bool WmAffineInverse(const WmAffine &M, WmAffine &out) {
+    double det = M.a * M.d - M.b * M.c;
+    if (fabs(det) < 1e-9) return false;
+    out.a = M.d / det;  out.b = -M.b / det;
+    out.c = -M.c / det; out.d = M.a / det;
+    out.e = (M.c * M.f - M.d * M.e) / det;
+    out.f = (M.b * M.e - M.a * M.f) / det;
+    return true;
+}
+
+// v1.10.9: 计算页面内容流的“遗留坐标变换”——即在最外层（未被 q/Q 包裹）执行、
+// 直到内容末尾仍生效的 cm 变换的累积矩阵。某些 PDF（如本样本）在内容流里写了一条
+// 裸 cm（无配对 q/Q），会作用到其后拼接的所有内容；若直接追加白块而不补偿，白块就会
+// 被这条 cm 缩放/平移而错位。返回该累积矩阵，调用方用其逆矩阵把坐标系拉回页面默认空间。
+static WmAffine ComputeContentLeftoverMatrix(CosObj pageCos) {
+    WmAffine M = {1, 0, 0, 1, 0, 0};
+    CosObj contentsObj = CosDictGet(pageCos, ASAtomFromString("Contents"));
+    std::vector<CosObj> streams;
+    int t = CosObjGetType(contentsObj);
+    if (t == CosStream) {
+        streams.push_back(contentsObj);
+    } else if (t == CosArray) {
+        ASInt32 cnt = CosArrayLength(contentsObj);
+        for (ASInt32 k = 0; k < cnt; ++k) {
+            CosObj s = CosArrayGet(contentsObj, k);
+            if (CosObjGetType(s) == CosStream) streams.push_back(s);
+        }
+    } else {
+        return M;
+    }
+
+    std::string data;
+    for (CosObj &s : streams) { data += ReadCosStreamTextEx(s, 4 * 1024 * 1024, nullptr); data += "\n"; }
+
+    const size_t N = data.size();
+    size_t i = 0;
+    int depth = 0;
+    double nums[6] = {0, 0, 0, 0, 0, 0};
+    int ncount = 0;
+    auto isws = [](char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\0';
+    };
+    auto isdelim = [](char c) {
+        return c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' ||
+               c == '{' || c == '}' || c == '/' || c == '%';
+    };
+    while (i < N) {
+        char c = data[i];
+        if (isws(c)) { i++; continue; }
+        if (c == '%') { while (i < N && data[i] != '\n' && data[i] != '\r') i++; continue; }
+        if (c == '(') {                 // 文本字符串：跳过（内含的 q/Q/cm 字节不是操作符）
+            int pd = 1; i++;
+            while (i < N && pd > 0) {
+                char d = data[i];
+                if (d == '\\') { i += 2; continue; }
+                if (d == '(') pd++; else if (d == ')') pd--;
+                i++;
+            }
+            ncount = 0; continue;
+        }
+        if (c == '<') {
+            if (i + 1 < N && data[i + 1] == '<') { i += 2; continue; }  // 字典起始
+            i++; while (i < N && data[i] != '>') i++; if (i < N) i++;    // 十六进制字符串
+            ncount = 0; continue;
+        }
+        if (c == '>' || c == '[' || c == ']' || c == '{' || c == '}') { i++; continue; }
+        if (c == '/') {                 // 名字对象
+            i++; while (i < N && !isws(data[i]) && !isdelim(data[i])) i++;
+            continue;
+        }
+        if ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
+            size_t st = i; i++;
+            while (i < N && !isws(data[i]) && !isdelim(data[i])) i++;
+            double v = strtod(data.substr(st, i - st).c_str(), nullptr);
+            if (ncount < 6) { nums[ncount++] = v; }
+            else { for (int j = 0; j < 5; j++) nums[j] = nums[j + 1]; nums[5] = v; }
+            continue;
+        }
+        // 操作符（字母 token）
+        size_t st = i;
+        while (i < N && !isws(data[i]) && !isdelim(data[i])) i++;
+        std::string op = data.substr(st, i - st);
+        if (op == "q") { depth++; }
+        else if (op == "Q") { if (depth > 0) depth--; }
+        else if (op == "cm") {
+            if (depth == 0 && ncount >= 6) {
+                WmAffine C = {nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]};
+                M = WmAffineMul(C, M);   // 新 CTM = C · 旧CTM（C 先作用）
+            }
+        }
+        else if (op == "BI") {          // 内联图像：跳到以空白分隔的 EI 之后（其间是二进制数据）
+            size_t j = i;
+            while (j + 1 < N) {
+                if (data[j] == 'E' && data[j + 1] == 'I' &&
+                    (j == 0 || isws(data[j - 1])) && (j + 2 >= N || isws(data[j + 2]))) {
+                    j += 2; break;
+                }
+                j++;
+            }
+            i = j;
+        }
+        ncount = 0;                     // 操作符消费掉其前面的操作数
+    }
+    return M;
+}
+
 // v1.10.9: 涂白兜底——Acrobat 的 PDE 图层写不动本页（错误16）时，直接在 Cos 层往页面内容
 // 末尾追加一条“白色矩形填充”流，绕开 PDPageSetPDEContent。rect 为页面用户空间坐标（pt）。
 // 追加在最后，保证白块画在最上层，覆盖其下的水印文字与扫描底图。
@@ -1949,9 +2069,24 @@ static bool AppendWhiteRectCosStream(PDPage page, const ASFixedRect &rect) {
     float h = ASFixedToFloat(rect.top - rect.bottom);
     if (w <= 0.0f || h <= 0.0f) return false;
 
-    char body[256];
+    // 若页面内容流里有未复原的裸 cm，先在白块前加上它的逆变换，把坐标系拉回页面默认空间，
+    // 否则白块会被该 cm 缩放/平移而偏离框选位置（表现为“涂白往下偏”）。
+    char cmPrefix[128]; cmPrefix[0] = '\0';
+    WmAffine lm = ComputeContentLeftoverMatrix(pageCos);
+    bool nearIdentity = fabs(lm.a - 1) < 1e-6 && fabs(lm.d - 1) < 1e-6 &&
+                        fabs(lm.b) < 1e-6 && fabs(lm.c) < 1e-6 &&
+                        fabs(lm.e) < 1e-6 && fabs(lm.f) < 1e-6;
+    if (!nearIdentity) {
+        WmAffine inv;
+        if (WmAffineInverse(lm, inv)) {
+            snprintf(cmPrefix, sizeof(cmPrefix), "%.6f %.6f %.6f %.6f %.6f %.6f cm\n",
+                     inv.a, inv.b, inv.c, inv.d, inv.e, inv.f);
+        }
+    }
+
+    char body[384];
     int n = snprintf(body, sizeof(body),
-                     "\nq\n1 1 1 rg\n%.2f %.2f %.2f %.2f re\nf\nQ\n", l, b, w, h);
+                     "\nq\n%s1 1 1 rg\n%.2f %.2f %.2f %.2f re\nf\nQ\n", cmPrefix, l, b, w, h);
     if (n <= 0) return false;
 
     volatile bool ok = false;
