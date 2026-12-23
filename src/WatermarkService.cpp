@@ -255,6 +255,61 @@ static bool IsLightFillColor(const PDEGraphicState &gs) {
     return false; // 其他色彩空间保守按非浅色，避免误删
 }
 
+// 方案B(v1.10.11): 判断网址在其文本片段里是否“裸露”——即去掉该网址后，周围没有成词的
+// 英文字母串（≥3 个连续 ASCII 字母算一个词）。水印里的网址旁边通常只有中文推广字或别的
+// 网址（去掉后几乎没有英文词），而正文/标题里的网址往往嵌在英文句子中（如
+// "Welcome to www.xxx.cn" 去掉网址后剩 "Welcometo"）。用它把“跨页重复的水印网址”和
+// “正文里偶然重复出现、含网址的英文标题/句子”区分开，避免误删正文。
+static bool IsBareUrlContext(const std::string &text, const std::string &url) {
+    std::string t = text;
+    // 去掉 url（大小写不敏感，去掉全部出现）
+    if (!url.empty()) {
+        std::string lowT, lowU;
+        lowT.reserve(t.size());
+        for (char c : t) lowT += (char)tolower((unsigned char)c);
+        for (char c : url) lowU += (char)tolower((unsigned char)c);
+        size_t pos;
+        while ((pos = lowT.find(lowU)) != std::string::npos) {
+            t.erase(pos, lowU.size());
+            lowT.erase(pos, lowU.size());
+        }
+    }
+    // 统计剩余文本里最长的连续 ASCII 字母串
+    int run = 0, maxRun = 0;
+    for (unsigned char c : t) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+            if (++run > maxRun) maxRun = run;
+        } else {
+            run = 0;
+        }
+    }
+    return maxRun <= 2; // 剩余英文词不超过 2 个字母 => 认为网址是裸露的（水印）
+}
+
+// 方案B(v1.10.11): 取出内容流 stmData 中位置 at 处字节所在的 PDF 字符串字面量 (...) 的内容，
+// 用于对该网址所在的 Tj 文本做“裸网址”判别。找不到配对括号时回退为 at 附近 ±60 字节窗口。
+static std::string GetEnclosingParenString(const std::string &stmData, size_t at) {
+    size_t n = stmData.size();
+    if (at >= n) return std::string();
+    size_t lo = at;
+    while (lo > 0) {
+        if (stmData[lo] == '(' && (lo == 0 || stmData[lo - 1] != '\\')) break;
+        if (stmData[lo] == ')' && lo != at) { lo = std::string::npos; break; }
+        lo--;
+    }
+    if (lo != std::string::npos && lo < n && stmData[lo] == '(') {
+        size_t hi = at;
+        while (hi < n) {
+            if (stmData[hi] == ')' && stmData[hi - 1] != '\\') break;
+            hi++;
+        }
+        if (hi < n) return stmData.substr(lo + 1, hi - lo - 1);
+    }
+    size_t s = (at > 60) ? at - 60 : 0;
+    size_t e = (at + 60 < n) ? at + 60 : n;
+    return stmData.substr(s, e - s);
+}
+
 // Match a keyword against a PDF text-run's raw bytes. Keywords come in as
 // standard UTF-8; the run bytes can be WinAnsi/Latin-1, GBK, UTF-16BE or
 // UTF-16LE depending on how the producer embedded the text. ASCII/URL
@@ -1594,6 +1649,25 @@ static bool CleanCosWatermarkStreams(PDPage page, const CleanOptions &opts, Clea
             }
         }
 
+        // 方案B(v1.10.11): 该直写文本流含“跨页重复出现、且在所在 Tj 文本里裸露”的文字网址
+        // → 整条短流判为网址水印。流长已 <=2048（见上）；两道证据缺一不可：
+        //   ① 跨页反复出现（opts.watermarkTextUrls，正文/一次性网址不在其中）；
+        //   ② 网址在其文本片段里裸露（旁边无英文成词，排除“含网址的英文正文标题/句子”）。
+        // 命中后连带删除同流中的中英混排推广字（如“标准资料收藏家…易启标准网…”整行）。
+        // 点选模式 watermarkTextUrls 为空，不触发。
+        if (!isWatermark && !opts.watermarkTextUrls.empty()) {
+            for (const auto &u : opts.watermarkTextUrls) {
+                if (u.empty()) continue;
+                size_t at = stmData.find(u);
+                if (at == std::string::npos) continue;
+                if (!IsBareUrlContext(GetEnclosingParenString(stmData, at), u)) continue;
+                isWatermark = true;
+                matchedKw = "URL\xe6\xb0\xb4\xe5\x8d\xb0(\xe8\xb7\xa8\xe9\xa1\xb5)"; // URL水印(跨页)
+                WmDiagLog("CleanCos: stream removed by repeated bare text-URL watermark: %s", u.c_str());
+                break;
+            }
+        }
+
         if (isWatermark) {
             CosArrayRemoveNth(contentsObj, i);
             anyRemoved = true;
@@ -2224,9 +2298,65 @@ CleanResult WatermarkService::cleanActiveDocument(const CleanOptions &opts) {
     return cleanDocument(pdDoc, opts);
 }
 
-CleanResult WatermarkService::cleanDocument(PDDoc pddoc, const CleanOptions &opts) {
+// 方案B(v1.10.11): 收集一页内容流里“作为文字出现的网址”（ASCII 域名 token）。
+// 扫描解码后的内容流字节，找 www. / http(s):// 开头、由 URL 字符组成的片段，
+// 用 ContainsWebAddress 复核后按原样（大小写、字节）存入集合，供跨页重复统计与后续按字节匹配。
+static void CollectPageTextUrls(PDPage page, std::set<std::string> &out) {
+    if (!page) return;
+    CosObj pageCos = PDPageGetCosObj(page);
+    if (CosObjGetType(pageCos) != CosDict) return;
+    CosObj contents = CosDictGet(pageCos, ASAtomFromString("Contents"));
+    std::vector<CosObj> streams;
+    int t = CosObjGetType(contents);
+    if (t == CosStream) {
+        streams.push_back(contents);
+    } else if (t == CosArray) {
+        ASInt32 c = CosArrayLength(contents);
+        for (ASInt32 k = 0; k < c; ++k) {
+            CosObj s = CosArrayGet(contents, k);
+            if (CosObjGetType(s) == CosStream) streams.push_back(s);
+        }
+    } else {
+        return;
+    }
+    auto isUrlChar = [](unsigned char c) -> bool {
+        if (c <= 0x20 || c >= 0x80) return false;              // 空白或非 ASCII 结束
+        if (c == '(' || c == ')' || c == '\\' ||               // PDF 字符串分隔/转义
+            c == '<' || c == '>' || c == '[' || c == ']' ||
+            c == '{' || c == '}') return false;
+        return true;
+    };
+    for (CosObj &s : streams) {
+        std::string d = ReadCosStreamText(s);
+        size_t n = d.size();
+        for (size_t i = 0; i + 4 <= n;) {
+            bool atWww  = (d.compare(i, 4, "www.") == 0);
+            bool atHttp = (i + 7 <= n && d.compare(i, 7, "http://") == 0) ||
+                          (i + 8 <= n && d.compare(i, 8, "https://") == 0);
+            if (atWww || atHttp) {
+                size_t j = i;
+                while (j < n && isUrlChar((unsigned char)d[j])) j++;
+                std::string tok = d.substr(i, j - i);
+                while (!tok.empty()) {                          // 去掉结尾标点
+                    char c = tok.back();
+                    if (c == '.' || c == ',' || c == ';' || c == ':' || c == '-') tok.pop_back();
+                    else break;
+                }
+                if (tok.size() >= 6 && ContainsWebAddress(tok)) out.insert(tok);
+                i = (j > i) ? j : i + 1;
+            } else {
+                i++;
+            }
+        }
+    }
+}
+
+CleanResult WatermarkService::cleanDocument(PDDoc pddoc, const CleanOptions &optsIn) {
     CleanResult totalRes;
     if (!pddoc) return totalRes;
+
+    // 本地可写副本：预扫描结果（跨页重复文字网址）写入 opts.watermarkTextUrls，供各删除路径使用。
+    CleanOptions opts = optsIn;
 
     // Safety net covering every destructive entry point that runs the full
     // rule set (one-click clean and batch): snapshot the pristine document
@@ -2267,6 +2397,31 @@ CleanResult WatermarkService::cleanDocument(PDDoc pddoc, const CleanOptions &opt
             }
         }
     }
+
+    // 方案B(v1.10.11): 预扫描“作为文字出现、且跨多页反复出现的网址”。
+    // 同一网址 >=3 页且 >= 页数的 1/3 才认定为水印网址——正文里的网址不会这样反复出现，
+    // 页眉页脚虽重复但不含网址，故不会误删正文。命中集合的文字网址及其所在短水印流/同 run
+    // 一律清除，不受字号/颜色守卫限制（见 CleanCosWatermarkStreams 与 getWatermarkTextRuns）。
+    std::set<std::string> wmTextUrls;
+    if (opts.removeKeywordText && !opts.targetFingerprint.active) {
+        std::map<std::string, int> pagesWithUrl;
+        for (ASInt32 p = 0; p < numPages; ++p) {
+            PDPage page = PDDocAcquirePage(pddoc, p);
+            if (!page) continue;
+            std::set<std::string> onPage;
+            CollectPageTextUrls(page, onPage);
+            for (const auto &u : onPage) pagesWithUrl[u]++;
+            PDPageRelease(page);
+        }
+        for (const auto &kv : pagesWithUrl) {
+            if (kv.second >= 3 && kv.second * 3 >= numPages) {
+                wmTextUrls.insert(kv.first);
+                WmDiagLog("cleanDocument: repeated text URL treated as watermark: %s (%d of %d pages)",
+                          kv.first.c_str(), kv.second, (int)numPages);
+            }
+        }
+    }
+    opts.watermarkTextUrls = wmTextUrls;
 
     for (ASInt32 p = 0; p < numPages; ++p) {
         PDPage page = PDDocAcquirePage(pddoc, p);
@@ -2734,6 +2889,23 @@ std::vector<ASInt32> WatermarkService::getWatermarkTextRuns(PDEText text, const 
                         outMatchedKeyword = "URL水印";
                         matchedRuns.push_back(r);
                         runMatched = true;
+                    }
+                }
+
+                // 方案B(v1.10.11): run 含“跨页重复出现的文字网址”→ 判为网址水印，
+                // 不受字号/颜色守卫限制（覆盖小字号、深色、单流页的链接水印，如 46pt 黑色 bzfxw）。
+                // 仅 ASCII run 参与（网址为 ASCII；CJK 字形码不参与，避免误匹配）。
+                if (!runMatched && opts.removeKeywordText && asciiOnly &&
+                    !opts.watermarkTextUrls.empty()) {
+                    for (const auto &u : opts.watermarkTextUrls) {
+                        if (u.empty() || s.find(u) == std::string::npos) continue;
+                        // 同样要求“裸网址”：run 文本去掉网址后不含成词英文，排除含网址的正文标题/句子。
+                        if (!IsBareUrlContext(s, u)) continue;
+                        outMatchedType = "Keyword";
+                        outMatchedKeyword = "URL水印(跨页)";
+                        matchedRuns.push_back(r);
+                        runMatched = true;
+                        break;
                     }
                 }
 
