@@ -1313,6 +1313,52 @@ static bool IsPureKeywordTextStream(const std::string &stm, CosObj resources,
     return nonEmptyCount > 0;
 }
 
+// 方案B(v1.10.12): 解码版“纯水印网址流”判定。用于子集字体（Identity-H/CID）编码、
+// 原始字节里没有 ASCII 网址、须按 /ToUnicode 解码才能看出是网址的情形（如“学兔兔 www.bzfxw.com”
+// 用 SimSun Identity-H 写成 <005a...> 字形码）。判据：
+//   · 不含图像/着色/Do 等绘制算符（仅文本），且有 BT/ET；
+//   · 整条流的每个非空文字段，解码后都含某个“跨页重复水印网址”(wmUrls) 且该网址在段内裸露；
+//     只要有一段是普通正文（含成词英文或不含水印网址），立即判否、保留整流。
+// 满足以上即判为水印流——此类“整条流只有反复出现的裸网址”即便是不可见文字（Tr3 选择层）
+// 也属水印，故不设 allowInvisible 守卫（正文的 OCR 隐形层是逐页不同的正文，不会是单一重复网址）。
+static bool IsPureWatermarkUrlStream(const std::string &stm, CosObj resources,
+                                     const std::set<std::string> &wmUrls,
+                                     std::string &outKeyword) {
+    if (wmUrls.empty() || stm.empty() || stm.size() > 4096) return false;
+
+    static const char *kForbiddenOps[] = {
+        "BI", "ID", "EI", "Do", "sh",
+        "S", "s", "f", "F", "f*", "B", "B*", "b", "b*"
+    };
+    for (const char *op : kForbiddenOps) {
+        if (StreamHasOperator(stm, op)) return false;
+    }
+    if (!StreamHasOperator(stm, "BT") || !StreamHasOperator(stm, "ET")) return false;
+
+    std::vector<StreamTextSegment> segs;
+    bool hasTextShow = false, hasInvisible = false;
+    ExtractStreamTextSegments(resources, stm, segs, hasTextShow, hasInvisible);
+    if (!hasTextShow || segs.empty()) return false;
+
+    int nonEmptyCount = 0;
+    for (const auto &seg : segs) {
+        if (IsAllWhitespace(seg.decodedUtf8) && IsAllWhitespace(seg.rawBytes)) continue;
+        nonEmptyCount++;
+        bool segMatched = false;
+        for (const auto &u : wmUrls) {
+            if (u.empty()) continue;
+            if (seg.decodedUtf8.find(u) != std::string::npos &&
+                IsBareUrlContext(seg.decodedUtf8, u)) {
+                segMatched = true;
+                if (outKeyword.empty()) outKeyword = "URL\xe6\xb0\xb4\xe5\x8d\xb0(\xe8\xb7\xa8\xe9\xa1\xb5)"; // URL水印(跨页)
+                break;
+            }
+        }
+        if (!segMatched) return false; // 有正文段 => 保留整流
+    }
+    return nonEmptyCount > 0;
+}
+
 // T2-2: 校验页面流是否只包含 q / Q / cm / gs / Do（纯 XObject 包装流），并收集所有 Do 目标名称。
 static bool IsPureDoWrapperStream(const std::string &stm, CosObj pageResources,
                                   std::vector<std::string> &outXObjNames,
@@ -1665,6 +1711,19 @@ static bool CleanCosWatermarkStreams(PDPage page, const CleanOptions &opts, Clea
                 matchedKw = "URL\xe6\xb0\xb4\xe5\x8d\xb0(\xe8\xb7\xa8\xe9\xa1\xb5)"; // URL水印(跨页)
                 WmDiagLog("CleanCos: stream removed by repeated bare text-URL watermark: %s", u.c_str());
                 break;
+            }
+        }
+
+        // 方案B 扩展(v1.10.12): 子集字体字形码编码的水印流，原始字节无 ASCII 网址，
+        // 上面的 stmData.find 匹配不到；此处解码(ToUnicode)后判定“整条流只有跨页重复的裸网址”。
+        // 覆盖 QGDW 这类“学兔兔 www.bzfxw.com”用 Identity-H 写成 <005a...> 的可见灰色页眉流，
+        // 以及其配套的不可见(Tr3)大字选择层流；正文流因含正文段被 IsPureWatermarkUrlStream 保留。
+        if (!isWatermark && !opts.watermarkTextUrls.empty()) {
+            std::string kw3;
+            if (IsPureWatermarkUrlStream(stmData, resObj, opts.watermarkTextUrls, kw3)) {
+                isWatermark = true;
+                matchedKw = kw3;
+                WmDiagLog("CleanCos: decoded pure watermark-URL stream removed (CID/ToUnicode)");
             }
         }
 
@@ -2326,8 +2385,8 @@ static void CollectPageTextUrls(PDPage page, std::set<std::string> &out) {
             c == '{' || c == '}') return false;
         return true;
     };
-    for (CosObj &s : streams) {
-        std::string d = ReadCosStreamText(s);
+    // 从一段文字里抽取所有网址 token，去结尾标点后校验，命中即并入 out。
+    auto harvestUrls = [&](const std::string &d) {
         size_t n = d.size();
         for (size_t i = 0; i + 4 <= n;) {
             bool atWww  = (d.compare(i, 4, "www.") == 0);
@@ -2347,6 +2406,20 @@ static void CollectPageTextUrls(PDPage page, std::set<std::string> &out) {
             } else {
                 i++;
             }
+        }
+    };
+    // v1.10.12: 页面 /Resources（取字体 /ToUnicode，用于解码子集字体字形码编码的网址）。
+    CosObj res = CosDictGet(pageCos, ASAtomFromString("Resources"));
+    for (CosObj &s : streams) {
+        std::string d = ReadCosStreamText(s);
+        // ① 原始流字节里直接出现的 ASCII 网址（如 Times-Roman 真 ASCII 的网址流）。
+        harvestUrls(d);
+        // ② 子集字体（Identity-H/CID）编码的网址，原始字节无 ASCII，需按 /ToUnicode 解码后再找。
+        std::vector<StreamTextSegment> segs;
+        bool hasShow = false, hasInv = false;
+        ExtractStreamTextSegments(res, d, segs, hasShow, hasInv);
+        for (const auto &seg : segs) {
+            if (!seg.decodedUtf8.empty()) harvestUrls(seg.decodedUtf8);
         }
     }
 }
